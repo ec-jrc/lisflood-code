@@ -605,7 +605,7 @@ class waterabstraction(HydroModule):
                 # if irrigated soil is less than Pf3 then fill up to Pf3 (if there is water demand)
                 # if more than Pf3 the additional water is transpirated
                 # there is no water demand if the soil is frozen                  
-                IrrigationDemandW1b = np.maximum(IrrigationWaterDemand - (self.var.WFilla - self.var.W1a.values[ivegIrrigatedPrescribed]), 0)
+                IrrigationDemandW1b = np.maximum(IrrigationWaterDemand - np.maximum(self.var.WFilla - self.var.W1a.values[ivegIrrigatedPrescribed], 0), 0)
                 self.var.W1a.values[ivegIrrigatedPrescribed] = np.where(self.var.W1a.values[ivegIrrigatedPrescribed] >= self.var.WFilla, self.var.W1a.values[ivegIrrigatedPrescribed],
                                                  np.minimum(self.var.WFilla, self.var.W1a.values[ivegIrrigatedPrescribed] + IrrigationWaterDemand))
                 self.var.W1b.values[ivegIrrigatedPrescribed] = np.where(self.var.W1b.values[ivegIrrigatedPrescribed] >= self.var.WFillb, self.var.W1b.values[ivegIrrigatedPrescribed],
