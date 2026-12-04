@@ -46,7 +46,7 @@ working):
                                    NUMBA_AUTO_MIN_PIXELS); "all"/0 => all cores;
                                    N => N threads.
   * ``numCPUs_routingNumba``    - routing-substep numba thread cap. absent/
-                                  "auto" => clamp(round(host/2), 8, 16);
+                                  "auto" => clamp(round(0.7*host), 8, 28);
                                   "all"/0 => all cores (no cap); N => N threads.
                                   Applied only around the routing substep loop
                                   (small per-substep payload collapses above a
@@ -69,6 +69,9 @@ working):
                                   kernel). Only the opt-in earthkit reporting
                                   path builds this pool. Default: 1 (capped);
                                   0/"all"/"auto"/absent => uncapped (all cores).
+                                  Does not govern the fused batched
+                                  upstream-sum (ek_upstream_sum_batch), which
+                                  is a numba kernel on the numba thread count.
 A value of 0 (or empty/"all") means "use all available cores". For BLAS,
 "auto" (or an absent setting) is a flat serial default (1) on all domain sizes.
 
@@ -423,21 +426,32 @@ def resolve_numba_threads(binding, num_pixels=None):
     return None
 
 
-# Routing-kernel numba cap bounds. The per-substep routing kernels have a small
-# payload (one topological traversal of the river network per substep), so
-# beyond a modest OpenMP worker count the fork/join cost dominates and wall time
-# grows. The auto policy therefore caps the numba pool around the routing
-# substep loop to clamp(round(host/2), 8, 16): half the host cores, but never
-# fewer than 8 nor more than 16.
+# Routing-kernel numba cap. The per-substep routing kernels have a small
+# payload (one topological traversal of the river network per substep), so the
+# OpenMP fork/join cost dominates once the worker count is large: wall time
+# improves with threads up to a saturation point and then stays flat while CPU
+# time keeps growing. The auto policy therefore scales the routing pool with
+# the host and saturates:
+#     clamp(round(ROUTING_NUMBA_HOST_FRACTION * host), MIN, MAX)
+# i.e. 70% of the host cores, never fewer than 8 nor more than 28 threads.
 ROUTING_NUMBA_MIN_THREADS = 8
-ROUTING_NUMBA_MAX_THREADS = 16
+ROUTING_NUMBA_MAX_THREADS = 28
+# Fraction of host cores, as an exact integer ratio (7/10) so that rounding is
+# deterministic (no binary floating point involved).
+ROUTING_NUMBA_HOST_FRACTION_NUM = 7
+ROUTING_NUMBA_HOST_FRACTION_DEN = 10
 
 
 def _routing_numba_auto(host):
-    """Auto policy value: clamp(round(host/2), MIN, MAX)."""
+    """Auto policy value: clamp(round(0.7 * host), MIN, MAX).
+
+    Rounding is half-up in exact integer arithmetic. The result is later
+    limited to the host and land-phase counts by :func:`configure_parallelism`.
+    """
     if host is None:
         host = _host_cpu_count()
-    k = int(round(host / 2))
+    k = (ROUTING_NUMBA_HOST_FRACTION_NUM * int(host)
+         + ROUTING_NUMBA_HOST_FRACTION_DEN // 2) // ROUTING_NUMBA_HOST_FRACTION_DEN
     return min(max(k, ROUTING_NUMBA_MIN_THREADS), ROUTING_NUMBA_MAX_THREADS)
 
 
@@ -447,11 +461,9 @@ def resolve_routing_numba_threads(binding, host=None):
     Controlled by the optional ``numCPUs_routingNumba`` setting:
 
       * absent / "" / "auto"  -> the auto policy
-        ``clamp(round(host/2), ROUTING_NUMBA_MIN_THREADS,
-        ROUTING_NUMBA_MAX_THREADS)`` (half the host cores, floored at 8, capped
-        at 16). ``round`` is Python banker's rounding, but the documented
-        anchors (host 16->8, 28->14, 56->16, 112->16) are all even so the
-        half-case never arises.
+        ``clamp(round(0.7 * host), ROUTING_NUMBA_MIN_THREADS,
+        ROUTING_NUMBA_MAX_THREADS)`` (70% of the host cores, floored at 8,
+        saturating at 28). Rounding is half-up in integer arithmetic.
       * "all" / "0"           -> None, meaning "all cores" (no routing-specific
         cap; the land-phase numba count is left to stand).
       * a positive integer N  -> that fixed count.

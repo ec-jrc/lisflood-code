@@ -287,8 +287,8 @@ You can use builtin path variables in this template and reference to other paths
         threads make routing slower. This is capped INDEPENDENTLY of the
         land-phase pool (numCPUs_parallelNumba), which keeps using all cores.
         Values:
-            - "auto" (default)    : host-relative cap -- about half the cores,
-                                    clamped to the 8..16 band, and never above
+            - "auto" (default)    : host-relative cap -- about 70% of the cores,
+                                    clamped to the 8..28 band, and never above
                                     the land-phase count
             - "all" / "0"         : all available cores (no routing-specific cap)
             - "1", "2", ...       : manual thread count for the routing kernels

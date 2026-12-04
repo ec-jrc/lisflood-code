@@ -304,21 +304,22 @@ class TestPoolThreadsAutoDefault:
 
 class TestRoutingNumbaResolver:
     """resolve_routing_numba_threads: the new routing-substep cap policy.
-    auto/absent -> clamp(round(host/2), 8, 16); all/0 -> None (all cores);
+    auto/absent -> clamp(round(0.7*host), 8, 28); all/0 -> None (all cores);
     N -> N; malformed -> auto policy. Scheduling-only; never changes results."""
 
     @pytest.mark.parametrize(
         "host,expected",
-        [(16, 8), (28, 14), (56, 16), (112, 16)],
+        [(1, 8), (4, 8), (8, 8), (16, 11), (28, 20), (32, 22), (56, 28),
+         (64, 28), (112, 28), (128, 28), (256, 28)],
     )
-    def test_auto_token_is_clamped_half_host(self, host, expected):
+    def test_auto_token_is_clamped_fraction_host(self, host, expected):
         assert par.resolve_routing_numba_threads(
             {"numCPUs_routingNumba": "auto"}, host=host) == expected
         # absent key resolves to the same auto policy
         assert par.resolve_routing_numba_threads({}, host=host) == expected
 
     def test_small_host_hits_clamp_floor(self):
-        # host 4 -> round(2) = 2 -> floored to 8 by the resolver. The host-level
+        # host 4 -> round(2.8) = 3 -> floored to 8 by the resolver. The host-level
         # cap (never exceed host) is applied at apply time in
         # configure_parallelism, asserted in TestRoutingNumbaConfigure.
         assert par.resolve_routing_numba_threads(
@@ -326,7 +327,7 @@ class TestRoutingNumbaResolver:
 
     def test_malformed_token_falls_back_to_auto(self):
         assert par.resolve_routing_numba_threads(
-            {"numCPUs_routingNumba": "abc"}, host=28) == 14
+            {"numCPUs_routingNumba": "abc"}, host=28) == 20
 
 
 class TestRoutingNumbaConfigure:
@@ -346,7 +347,7 @@ class TestRoutingNumbaConfigure:
             bounds.append(par._numba_config.NUMBA_NUM_THREADS)
         return min(bounds)
 
-    @pytest.mark.parametrize("host,raw", [(16, 8), (28, 14), (56, 16)])
+    @pytest.mark.parametrize("host,raw", [(16, 11), (28, 20), (56, 28)])
     def test_large_domain_applies_clamped_cap(self, monkeypatch, host, raw):
         self._patch_host(monkeypatch, host)
         # large domain -> land numba is all cores (effective_numba == host when
@@ -382,7 +383,7 @@ class TestRoutingNumbaConfigure:
             assert eff["routing_numba"] == 1
         else:
             # numba unavailable: land count is None, cap clamped to host/limit.
-            assert eff["routing_numba"] == min(16, 56)
+            assert eff["routing_numba"] == min(28, 56)
 
 
 class TestSetNumbaThreadsGuard:
