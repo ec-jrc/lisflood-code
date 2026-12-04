@@ -1,2 +1,7 @@
 include requirements.txt
 include *.xml
+
+# Keep the sdist small (PyPI limits each file to 100 MB) removing test data and docs
+prune tests/data
+prune docs
+global-exclude *.nc *.tss *.pyc
