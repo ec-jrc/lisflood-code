@@ -37,6 +37,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
 ]
 # version is derived from git by setuptools_scm; readme and (runtime)
@@ -76,7 +77,7 @@ __version__ = "{version}"
 # get version from GitHub-like tarballs (e.g. lisflood-code-5.0.0.tar.gz)
 parentdir_prefix_version = 'lisflood-code-'
 # used when building outside a git checkout with no version file present
-fallback_version = '5.0.0'
+fallback_version = '5.1.0'
 # omit the local +g<hash> segment so builds are uploadable to PyPI
 local_scheme = "no-local-version"
 

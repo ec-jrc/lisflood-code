@@ -1,4 +1,17 @@
 import os
+import sys
+
+# numpy releases before 2.3 can silently modify an operand in place on
+# Python 3.14 and later (faulty temporary-elision check), which corrupts
+# results without raising any error. Refuse to run on that combination.
+if sys.version_info >= (3, 14):
+    import numpy as _np
+    from packaging.version import Version as _Version
+    if _Version(_np.__version__) < _Version("2.3"):
+        raise ImportError(
+            "LISFLOOD on Python >= 3.14 requires numpy >= 2.3 (found numpy %s): "
+            "older numpy versions can silently corrupt results on this Python."
+            % _np.__version__)
 
 # Version is managed by setuptools_scm and written to _version.py at build time
 # (see pyproject.toml [tool.setuptools_scm]). The file is not tracked in git.
@@ -14,7 +27,7 @@ except ImportError:
         __version__ = '0.0.0'
 
 __authors__ = "Ad de Roo, Emiliano Gelati, Peter Burek, Johan van der Knijff"
-__date__ = "30/06/2026"
+__date__ = "04/12/2026"
 __copyright__ = "Copyright 2019-2026, European Commission - Joint Research Centre"
 __maintainer__ = "Stefania Grimaldi, Timo Schaffhauser, Carlo Russo, Cinzia Mazzetti, Corentin Carton De Wiart"
 __status__ = "Operation"
