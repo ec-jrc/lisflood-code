@@ -17,7 +17,7 @@ See the Licence for the specific language governing permissions and limitations 
 """
 import numpy as np
 from decimal import Decimal
-import numpy as np
+from numba import njit, prange
 
 from .errors import LisfloodWarning
 
@@ -171,15 +171,87 @@ def ek_upstream_sum_batch(net, fields_2d, node_weights=None):
     width, so every row is bit-identical to the scalar ek_upstream_sum of
     that field. The node axis MUST be last because node_weights broadcasts
     against the trailing axis; a transposed array raises a broadcast error.
+
+    Implemented as a numba kernel parallel over the batch axis (see
+    _upstream_sum_rows), not via earthkit-hydro's single-threaded traversal;
+    the scalar ek_upstream_sum stays on earthkit-hydro and is the equivalence
+    oracle. The input is never modified.
     """
     arr = np.asarray(fields_2d, dtype=np.float64)
     if arr.ndim != 2:
         raise ValueError(
             'ek_upstream_sum_batch expects a 2D array with layout '
             '(n_series, n_nodes) (node axis last); got ndim=%d' % arr.ndim)
-    out = _ekh.upstream.sum(net, arr, node_weights=node_weights,
-                            return_type=_EK_RETURN_TYPE)
-    return np.asarray(out)
+    # Weights are folded in BEFORE accumulation (numpy broadcast against the
+    # trailing node axis, which also rejects a transposed layout). Both
+    # branches create a fresh C-contiguous array, so the caller's input is
+    # never modified by the in-place accumulation below.
+    if node_weights is None:
+        base = np.array(arr, dtype=np.float64, order='C', copy=True)
+    else:
+        base = np.ascontiguousarray(arr * node_weights)
+        if base.dtype != np.float64:
+            base = base.astype(np.float64)
+    did, uid, offsets, max_group, max_index = _flat_groups(net)
+    # the kernel indexes without bounds checks: reject a mismatched node axis
+    if max_index >= base.shape[1]:
+        raise ValueError('ek_upstream_sum_batch: node axis length does not '
+                         'match the network')
+    _upstream_sum_rows(base, did, uid, offsets, max_group)
+    return base
+
+
+def _flat_groups(net):
+    """ Concatenate the network's topological groups once into flat int64
+    (downstream, upstream) index arrays plus group offsets and bounds, cached on the
+    network object. Group order (ascending topological) is preserved. """
+    cached = getattr(net, '_lis_flat_groups', None)
+    if cached is not None:
+        return cached
+    dids, uids, offsets = [], [], [0]
+    for group in net.groups:
+        d = np.asarray(group[0], dtype=np.int64)
+        u = np.asarray(group[1], dtype=np.int64)
+        dids.append(d)
+        uids.append(u)
+        offsets.append(offsets[-1] + d.size)
+    did = np.concatenate(dids) if dids else np.empty(0, dtype=np.int64)
+    uid = np.concatenate(uids) if uids else np.empty(0, dtype=np.int64)
+    offsets = np.asarray(offsets, dtype=np.int64)
+    max_group = int(np.max(np.diff(offsets))) if len(offsets) > 1 else 0
+    max_index = int(max(did.max(), uid.max())) if did.size else -1
+    cached = (did, uid, offsets, max_group, max_index)
+    net._lis_flat_groups = cached
+    return cached
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _upstream_sum_rows(base, did, uid, offsets, max_group):
+    """ In-place upstream accumulation of every row of ``base`` (n_series,
+    n_nodes).
+
+    Rows are independent, so the batch axis is the ``prange`` axis; the group
+    chain is inherently serial (a group reads values finalised by earlier
+    groups) and runs in ascending topological order within each row. Each
+    group's upstream values are gathered into a per-row buffer before being
+    scatter-added in index order, so repeated downstream indices accumulate
+    in the same order as an unbuffered numpy add.at (fastmath off keeps the
+    floating-point summation order, hence bit-identical results). Each thread
+    writes only its own rows: no shared mutable state, no data race.
+    Governed by the numba thread count set centrally in parallelization.py.
+    """
+    n_rows = base.shape[0]
+    n_groups = offsets.shape[0] - 1
+    for r in prange(n_rows):
+        buf = np.empty(max_group, dtype=np.float64)
+        row = base[r]
+        for g in range(n_groups):
+            lo = offsets[g]
+            hi = offsets[g + 1]
+            for i in range(lo, hi):
+                buf[i - lo] = row[uid[i]]
+            for i in range(lo, hi):
+                row[did[i]] += buf[i - lo]
 
 
 def model_precision():
