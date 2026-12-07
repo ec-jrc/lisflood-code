@@ -1,5 +1,6 @@
 attrs>=19.3.0
 beautifulsoup4>=4.8.1
+certifi>=2026.10.19
 cftime>=1.0.4.2
 dask>=2021.10.0
 earthkit-hydro>=1.1.0 
@@ -13,7 +14,8 @@ more-itertools>=7.2.0
 netCDF4>=1.7.4
 nine>=1.0.0
 numba>=0.54.0
-numpy>=1.21.0,<2.3
+numpy>=2.2; python_version < "3.14"
+numpy>=2.3.4; python_version >= "3.14"
 packaging>=19.2
 pandas>=2.3.3
 pathlib2>=2.3.5
