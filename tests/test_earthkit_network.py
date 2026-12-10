@@ -32,6 +32,7 @@ from lisflood.global_modules.earthkit_network import (
     ek_sample_zone_means,
     ek_upstream_sum,
     ek_upstream_sum_batch,
+    ek_weighted_fill,
     ek_zone_mean_at_gauges,
     get_earthkit_network,
 )
@@ -223,6 +224,64 @@ class TestUpstreamSumBatchKernel:
         assert np.array_equal(ek_upstream_sum_batch(net, f), expected)
 
 
+class TestPreweightedBuffer:
+    """Buffered (pre-weighted) path and gather-first sampling must equal the
+    stack + weight-multiply + full-grid cast path bit-for-bit."""
+
+    @staticmethod
+    def _setup(nrows, ncols, seed):
+        return TestUpstreamSumBatchKernel._setup(nrows, ncols, seed)
+
+    @requires_earthkit
+    @pytest.mark.parametrize('seed', [1, 2])
+    @pytest.mark.parametrize('dtype', [np.float64, np.float32])
+    def test_buffered_equals_stack_path(self, seed, dtype):
+        net, n_nodes = self._setup(23, 31, seed)
+        rng = np.random.default_rng(200 + seed)
+        weights = rng.random(n_nodes) * 1e3
+        fields = [(rng.random(n_nodes) * 1e3).astype(dtype) for _ in range(5)]
+        old = ek_upstream_sum_batch(
+            net, np.stack([np.asarray(f, dtype=np.float64) for f in fields]),
+            node_weights=weights)
+        buf = np.empty((len(fields), n_nodes), dtype=np.float64)
+        ek_weighted_fill(buf, fields, weights)
+        new = ek_upstream_sum_batch(net, buf, preweighted=True)
+        assert new is buf
+        assert np.array_equal(new, old)
+        # the persistent buffer can be refilled and reused
+        ek_weighted_fill(buf, fields, weights)
+        assert np.array_equal(ek_upstream_sum_batch(net, buf, preweighted=True), old)
+
+    @requires_earthkit
+    def test_preweighted_validation(self):
+        net, n_nodes = self._setup(12, 9, 4)
+        buf = np.ones((2, n_nodes))
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, buf, node_weights=np.ones(n_nodes), preweighted=True)
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, buf.astype(np.float32), preweighted=True)
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, np.ones((2, n_nodes - 5)), preweighted=True)
+
+    @requires_earthkit
+    @pytest.mark.parametrize('mp', [np.float32, np.float64])
+    def test_gather_first_equals_full_grid_cast(self, mp):
+        net, n_nodes = self._setup(23, 31, 3)
+        rng = np.random.default_rng(7)
+        weights = rng.random(n_nodes) * 1e3 + 1.0
+        inv_up = 1.0 / ek_upstream_sum(net, weights)
+        fields = [rng.random(n_nodes) * 1e3 for _ in range(4)]
+        buf = np.empty((len(fields), n_nodes), dtype=np.float64)
+        tot = ek_upstream_sum_batch(net, ek_weighted_fill(buf, fields, weights),
+                                    preweighted=True)
+        idx = np.sort(rng.choice(n_nodes, size=25, replace=False)).astype(np.int64)
+        for k in range(len(fields)):
+            full = (tot[k] * inv_up).astype(mp, copy=False)
+            gathered = (tot[k, idx] * inv_up[idx]).astype(mp, copy=False)
+            assert np.array_equal(gathered, full[idx])
+            # what sample_compressed stores (float32 cast of the model array)
+            assert np.array_equal(gathered.astype(np.float32),
+                                  full.astype(np.float32)[idx])
 class TestZoneMeans:
 
     def test_zone_mean_matches_numpy_oracle(self):

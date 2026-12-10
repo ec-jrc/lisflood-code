@@ -154,7 +154,7 @@ def ek_upstream_sum(net, field_1d, node_weights=None):
     return np.asarray(out)
 
 
-def ek_upstream_sum_batch(net, fields_2d, node_weights=None):
+def ek_upstream_sum_batch(net, fields_2d, node_weights=None, preweighted=False):
     """ Batched form of ek_upstream_sum: one topological traversal for a
     stack of fields that share the same network and node_weights.
 
@@ -175,8 +175,29 @@ def ek_upstream_sum_batch(net, fields_2d, node_weights=None):
     Implemented as a numba kernel parallel over the batch axis (see
     _upstream_sum_rows), not via earthkit-hydro's single-threaded traversal;
     the scalar ek_upstream_sum stays on earthkit-hydro and is the equivalence
-    oracle. The input is never modified.
+    oracle. The input is never modified, except with ``preweighted=True``.
+    preweighted   : if True, ``fields_2d`` must already be a C-contiguous
+                    float64 (n_series, n_nodes) array holding the weighted
+                    fields (see ek_weighted_fill); ``node_weights`` must then
+                    be None. The array is accumulated IN PLACE and returned,
+                    which avoids the copy made by the default path. Per
+                    element the result is identical to the default path.
     """
+    if preweighted:
+        base = fields_2d
+        if node_weights is not None:
+            raise ValueError('ek_upstream_sum_batch: preweighted input must '
+                             'not be combined with node_weights')
+        if (not isinstance(base, np.ndarray) or base.ndim != 2
+                or base.dtype != np.float64 or not base.flags['C_CONTIGUOUS']):
+            raise ValueError('ek_upstream_sum_batch: preweighted input must '
+                             'be a C-contiguous float64 2D ndarray')
+        did, uid, offsets, max_group, max_index = _flat_groups(net)
+        if max_index >= base.shape[1]:
+            raise ValueError('ek_upstream_sum_batch: node axis length does '
+                             'not match the network')
+        _upstream_sum_rows(base, did, uid, offsets, max_group)
+        return base
     arr = np.asarray(fields_2d, dtype=np.float64)
     if arr.ndim != 2:
         raise ValueError(
@@ -201,6 +222,19 @@ def ek_upstream_sum_batch(net, fields_2d, node_weights=None):
     return base
 
 
+def ek_weighted_fill(buf, fields, node_weights):
+    """ Fill the persistent (n_series, n_nodes) float64 buffer ``buf`` with
+    ``field * node_weights`` row by row (one fused pass per series, no
+    intermediate stacked copy) and return ``buf``. Each element is the same
+    float64 product as ``np.stack(fields) * node_weights`` (float32 fields
+    are promoted exactly). Feed the result to
+    ek_upstream_sum_batch(..., preweighted=True).
+    """
+    if buf.shape[0] != len(fields):
+        raise ValueError('ek_weighted_fill: buffer rows != number of fields')
+    for k, field in enumerate(fields):
+        np.multiply(field, node_weights, out=buf[k])
+    return buf
 def _flat_groups(net):
     """ Concatenate the network's topological groups once into flat int64
     (downstream, upstream) index arrays plus group offsets and bounds, cached on the

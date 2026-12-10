@@ -327,6 +327,8 @@ class routing(HydroModule):
         # Channel length [m]
         self.var.InvChanLength = 1 / self.var.ChanLength
         # Inverse of channel length [1/m]
+        self.var.FlowVelocitySinuosityFactor = np.minimum(np.sqrt(self.var.PixelArea) * self.var.InvChanLength, 1)
+        # static sinuosity reduction applied to the flow velocity (computed once)
 
         # Following calculations are needed to calculate Alpha parameter in kinewave.
         # Alpha currently fixed at half of bankfull depth (this may change in future versions!)
@@ -1037,23 +1039,27 @@ class routing(HydroModule):
 
             # Legacy
             # TotalCrossSectionArea = np.maximum(self.var.ChanM3Kin * self.var.InvChanLength, 0.01)
-            tmpLocalVarTotalCrossSectionArea = np.maximum(self.var.ChanM3 * self.var.InvChanLength, 0.01)  # added prefix tmpLocalVar to avoid confusion with self.var.TotalCrossSectionArea
-            self.var.FlowVelocity = np.minimum(self.var.ChanQKin/tmpLocalVarTotalCrossSectionArea, 0.36*self.var.ChanQKin**0.24)
-            # Channel velocity (m/s); dividing Q (m3/s) by CrossSectionArea (m2)
-            # avoid extreme velocities by using the Wollheim 2006 equation
-            # assume 0.1 for upstream areas (outside ChanLdd)
-            self.var.FlowVelocity *= np.minimum(np.sqrt(self.var.PixelArea)*self.var.InvChanLength,1)
-            # reduction for sinuosity of channels
-            self.var.TravelDistance=self.var.FlowVelocity*self.var.DtSec
-            # if flow is fast, Traveltime=1, TravelDistance is high: Pixellength*DtSec
-            # if flow is slow, Traveltime=DtSec then TravelDistance=PixelLength
-            # maximum set to 30km/day for 5km cell, is at DtSec/Traveltime=6, is at Traveltime<DtSec/6
+            # FlowVelocity, TravelDistance and FlowMomentum are only consumed
+            # after the routing sub-step loop (reporting), so they are computed
+            # from the state of the last sub-step only.
+            if NoRoutingExecuted == (self.var.NoRoutSteps - 1):
+                tmpLocalVarTotalCrossSectionArea = np.maximum(self.var.ChanM3 * self.var.InvChanLength, 0.01)  # added prefix tmpLocalVar to avoid confusion with self.var.TotalCrossSectionArea
+                self.var.FlowVelocity = np.minimum(self.var.ChanQKin/tmpLocalVarTotalCrossSectionArea, 0.36*self.var.ChanQKin**0.24)
+                # Channel velocity (m/s); dividing Q (m3/s) by CrossSectionArea (m2)
+                # avoid extreme velocities by using the Wollheim 2006 equation
+                # assume 0.1 for upstream areas (outside ChanLdd)
+                self.var.FlowVelocity *= self.var.FlowVelocitySinuosityFactor
+                # reduction for sinuosity of channels
+                self.var.TravelDistance=self.var.FlowVelocity*self.var.DtSec
+                # if flow is fast, Traveltime=1, TravelDistance is high: Pixellength*DtSec
+                # if flow is slow, Traveltime=DtSec then TravelDistance=PixelLength
+                # maximum set to 30km/day for 5km cell, is at DtSec/Traveltime=6, is at Traveltime<DtSec/6
 
-            ####### added by Robert Dill, 2025/03/13
-            # calculate momentum map flow velocity * rivermass [kgm/s]
-            if option["repFlowMomMaps"]:
-                self.var.FlowMomentum = self.var.TotalCrossSectionArea * self.var.ChanLength * 1000 * self.var.FlowVelocity
-            #######
+                ####### added by Robert Dill, 2025/03/13
+                # calculate momentum map flow velocity * rivermass [kgm/s]
+                if option["repFlowMomMaps"]:
+                    self.var.FlowMomentum = self.var.TotalCrossSectionArea * self.var.ChanLength * 1000 * self.var.FlowVelocity
+                #######
 
 
     def KinRouting(self,SideflowChan):

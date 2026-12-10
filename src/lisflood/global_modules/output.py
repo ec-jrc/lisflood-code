@@ -42,6 +42,7 @@ try:
         get_earthkit_network,
         ek_upstream_sum,
         ek_upstream_sum_batch,
+        ek_weighted_fill,
         ek_upstream_mean,
         model_precision,
     )
@@ -50,6 +51,7 @@ except ImportError:  # pragma: no cover - earthkit-hydro not installed
     get_earthkit_network = None
     ek_upstream_sum = None
     ek_upstream_sum_batch = None
+    ek_weighted_fill = None
     ek_upstream_mean = None
 
     def model_precision():
@@ -1100,6 +1102,7 @@ class outputTssMap(object):
             # per series. The batch axis is a pure outer vectorization, so each
             # per-series result is bit-identical to the scalar path.
             _fused_changed = {}
+            _fused_gauge = {}
             if option['useEarthkitHydro'] and earthkit_available():
                 _fused_fields = []
                 _fused_keys = []
@@ -1108,18 +1111,31 @@ class outputTssMap(object):
                     if _how == 'total':
                         _what = 'self.var.' + report_time_serie_act[tss].output_var
                         _x_1d = eval(_what)
-                        _fused_fields.append(np.asarray(_x_1d, dtype=np.float64))
+                        _fused_fields.append(np.asarray(_x_1d))
                         _fused_keys.append(tss)
                 if _fused_fields:
                     _net = self._ek_network()
-                    _stacked = np.stack(_fused_fields)
-                    _tot = ek_upstream_sum_batch(_net, _stacked,
-                                                 node_weights=self.var.EkPixelArea)
+                    # persistent (n_series, n_nodes) buffer: fields*weights are
+                    # written straight into it and accumulated in place
+                    _shape = (len(_fused_fields), _fused_fields[0].shape[0])
+                    _buf = getattr(self, '_ek_batch_buf', None)
+                    if _buf is None or _buf.shape != _shape:
+                        _buf = np.empty(_shape, dtype=np.float64)
+                        self._ek_batch_buf = _buf
+                    ek_weighted_fill(_buf, _fused_fields, self.var.EkPixelArea)
+                    _tot = ek_upstream_sum_batch(_net, _buf, preweighted=True)
                     _mp = model_precision()
                     for _k, _key in enumerate(_fused_keys):
-                        _fused_changed[_key] = (_tot[_k] * self.var.EkInvUpArea).astype(
-                            _mp, copy=False)
-
+                        _t = self.var.Tss[_key]
+                        _idx = getattr(_t, '_sample_compressed_idx', None)
+                        if getattr(_t, '_compressed_sampling_ok', False) and _idx is not None:
+                            # only the gauge cells are read downstream:
+                            # gather first, then the same multiply and cast
+                            _fused_gauge[_key] = (_tot[_k, _idx] * self.var.EkInvUpArea[_idx]).astype(
+                                _mp, copy=False)
+                        else:
+                            _fused_changed[_key] = (_tot[_k] * self.var.EkInvUpArea).astype(
+                                _mp, copy=False)
             for tss in report_time_serie_act:
                 # report time series
                 what = 'self.var.' + report_time_serie_act[tss].output_var
@@ -1138,6 +1154,10 @@ class outputTssMap(object):
                         what = 'changed'
                     elif how == 'total':
                         # distribute the pre-batched upstream sum for this series
+                        if tss in _fused_gauge:
+                            # gauge-cell values only (single-cell gauges)
+                            self.var.Tss[tss].sample_compressed(_fused_gauge[tss], pre_gathered=True)
+                            continue
                         changed = _fused_changed[tss]
                         what = 'changed'
                 else:

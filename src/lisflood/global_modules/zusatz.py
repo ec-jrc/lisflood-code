@@ -490,7 +490,7 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
             value = Decimal("NaN")
         return value
 
-    def sample_compressed(self, array_1d):
+    def sample_compressed(self, array_1d, pre_gathered=False):
         """Fast equivalent of .sample() that reads gauge values directly from the
         1D compressed state array, avoiding the decompress -> numpy2pcr full-map
         conversion.
@@ -506,6 +506,9 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
         precision so the %14g tss formatting is identical to the .sample() path.
         Invalid / NaN values are stored as Decimal('NaN') (written as 1e31),
         exactly as .sample() does for an invalid cellvalue.
+        With pre_gathered=True, array_1d already holds only the gauge-cell
+        values (one per gauge, in gauge order), i.e. the result of indexing
+        the full array with the gauge index array.
         """
         arrayRowPos = self._userModel.currentTimeStep() - self._userModel.firstTimeStep()
         # tss header datatype: the .sample() path records the expression's
@@ -519,7 +522,7 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
         # must hold a Python float (valid) or Decimal('NaN') (invalid) so that
         # _writeTssFile can distinguish them (1e31 vs %14g) - exactly as the
         # inherited .sample() stores them.
-        gathered = vals[self._sample_compressed_idx]
+        gathered = vals if pre_gathered else vals[self._sample_compressed_idx]
         finite = np.isfinite(gathered)
         nan = Decimal("NaN")
         for col in range(self._ncodesId):
