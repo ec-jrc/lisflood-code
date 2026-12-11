@@ -170,6 +170,34 @@ class ETRS89TestCase(object):
         #         'tss': os.path.join(ref_dir, 'output_reference_6h/chanqavgdt.tss'),
         #     },
         # },
+        'snow': {
+            'report_map': 'SnowMaps', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/snow.nc'), 'tss': None},
+        },
+        'rain': {
+            'report_map': 'RainMaps', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/rain.nc'), 'tss': None},
+        },
+        'smelt': {
+            'report_map': 'SnowMeltMaps', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/smelt.nc'), 'tss': None},
+        },
+        'scov': {
+            'report_map': 'SnowCoverMaps', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/scov.nc'), 'tss': None},
+        },
+        'scova': {
+            'report_map': 'SnowCoverAEnd', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/scova.end.nc'), 'tss': None},
+        },
+        'scovb': {
+            'report_map': 'SnowCoverBEnd', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/scovb.end.nc'), 'tss': None},
+        },
+        'scovc': {
+            'report_map': 'SnowCoverCEnd', 'report_tss': None,
+            '86400': {'map': os.path.join(ref_dir, 'output_reference_snow/scovc.end.nc'), 'tss': None},
+        },
         'thia': {
             'report_map': 'Theta1IrrigationState',
             'report_tss': None,
