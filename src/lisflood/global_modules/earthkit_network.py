@@ -168,20 +168,16 @@ def ek_upstream_sum_batch(net, fields_2d, node_weights=None, preweighted=False):
 
     The batch axis is a pure outer vectorization: each node accumulates its
     upstream contributions in the same topological order regardless of batch
-    width, so every row is bit-identical to the scalar ek_upstream_sum of
-    that field. The node axis MUST be last because node_weights broadcasts
+    width, so every row equals the scalar ek_upstream_sum of that field. The node axis MUST be last because node_weights broadcasts
     against the trailing axis; a transposed array raises a broadcast error.
 
     Implemented as a numba kernel parallel over the batch axis (see
-    _upstream_sum_rows), not via earthkit-hydro's single-threaded traversal;
-    the scalar ek_upstream_sum stays on earthkit-hydro and is the equivalence
-    oracle. The input is never modified, except with ``preweighted=True``.
+    _upstream_sum_rows); the scalar ek_upstream_sum uses earthkit-hydro. The input is never modified, except with ``preweighted=True``.
     preweighted   : if True, ``fields_2d`` must already be a C-contiguous
                     float64 (n_series, n_nodes) array holding the weighted
                     fields (see ek_weighted_fill); ``node_weights`` must then
-                    be None. The array is accumulated IN PLACE and returned,
-                    which avoids the copy made by the default path. Per
-                    element the result is identical to the default path.
+                    be None. The array is accumulated IN PLACE and returned
+                    (no copy is made).
     """
     if preweighted:
         base = fields_2d
@@ -224,10 +220,8 @@ def ek_upstream_sum_batch(net, fields_2d, node_weights=None, preweighted=False):
 
 def ek_weighted_fill(buf, fields, node_weights):
     """ Fill the persistent (n_series, n_nodes) float64 buffer ``buf`` with
-    ``field * node_weights`` row by row (one fused pass per series, no
-    intermediate stacked copy) and return ``buf``. Each element is the same
-    float64 product as ``np.stack(fields) * node_weights`` (float32 fields
-    are promoted exactly). Feed the result to
+    ``field * node_weights`` row by row and return ``buf``. Products are
+    float64 (float32 fields are promoted exactly). Feed the result to
     ek_upstream_sum_batch(..., preweighted=True).
     """
     if buf.shape[0] != len(fields):
@@ -269,8 +263,8 @@ def _upstream_sum_rows(base, did, uid, offsets, max_group):
     groups) and runs in ascending topological order within each row. Each
     group's upstream values are gathered into a per-row buffer before being
     scatter-added in index order, so repeated downstream indices accumulate
-    in the same order as an unbuffered numpy add.at (fastmath off keeps the
-    floating-point summation order, hence bit-identical results). Each thread
+    in a fixed order (fastmath is off to keep the floating-point summation
+    order). Each thread
     writes only its own rows: no shared mutable state, no data race.
     Governed by the numba thread count set centrally in parallelization.py.
     """
@@ -315,13 +309,15 @@ def ek_upstream_mean(net, field_1d, node_weights, uparea_1d):
 
 def ek_zone_mean_at_gauges(net, field_1d, zone_codes_flat, n_codes):
     """ Numpy equivalent of PCRaster areaaverage(expr, spatialId): for each
-    gauge-zone code, the mean of the field over the cells bearing that code
-    (the zone cells themselves, NOT the upstream catchment).
+    zone code, the mean of the field over the cells bearing that code (the zone
+    cells themselves, NOT the upstream catchment). Despite the name it serves
+    every zone map used for reporting (gauges, sites, lakes, reservoirs,
+    polders, catchments), not only gauges.
 
     zone_codes_flat : 1D int array over the compressed cells; 0/negative =
-                      not a gauge cell (mirrors the pcr2numpy gauge map with
+                      cell not in any zone (mirrors the pcr2numpy zone map with
                       nan replaced by -9999)
-    n_codes         : number of gauge codes (max code)
+    n_codes         : number of zone codes (max code)
 
     Returns a 1D array of length n_codes+1 where entry k is the zone-k mean
     (entry 0 unused). Cast to float32 by the caller to match PCRaster's
@@ -340,16 +336,49 @@ def ek_zone_mean_at_gauges(net, field_1d, zone_codes_flat, n_codes):
     return means
 
 
+def ek_zone_cell_index(zone_codes_flat, n_codes):
+    """ Static list of the cells that belong to a zone, for ek_zone_mean_from_zone_cells.
+    Zone maps (gauges, lakes, reservoirs, catchments, ...) never change during a
+    run, so the cells with code > 0, their codes and the number of cells per
+    code are computed once here so the whole grid is not scanned at every
+    time step.
+    Returns (cell_idx, codes, counts, n_bins): ascending indices of the zone
+    cells in the compressed array, int64 codes at those cells, cell count per
+    code and the size of the per-code arrays.
+    """
+    zone_codes_flat = np.asarray(zone_codes_flat)
+    idx = np.flatnonzero(zone_codes_flat > 0)
+    codes = zone_codes_flat[idx].astype(np.int64)
+    n_bins = max(int(codes.max()) + 1 if codes.size else 1, n_codes + 1)
+    counts = np.bincount(codes, minlength=n_bins)
+    return idx, codes, counts, n_bins
+
+
+def ek_zone_mean_from_zone_cells(values_at_idx, zone_index):
+    """ Zone means (as ek_zone_mean_at_gauges) from the field values at the zone
+    cells only (values_at_idx = field[zone_index[0]],
+    zone_index = ek_zone_cell_index(...)). Cells are summed in ascending order
+    in float64.
+    """
+    _, codes, counts, n_bins = zone_index
+    sums = np.bincount(codes, weights=np.asarray(values_at_idx, dtype=np.float64),
+                       minlength=n_bins)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        means = sums / counts
+    return means
+
+
 def compute_gauge_zone_codes(outletsmapnp, maskflat, n_codes):
-    """ Zone codes over the compressed cells for multi-cell gauge zones.
+    """ Zone codes over the compressed cells, for zones of any size (the zone map
+    is usually a gauge/sites map but can be any reported zone map).
 
     Equivalent of the PCRaster spatialId map flattened to LISFLOOD's compressed
-    1D order: cells whose gauge code is finite and positive keep their code,
-    every other in-domain cell becomes 0 (= not a gauge cell).
+    1D order: cells whose code is finite and positive keep their code,
+    every other in-domain cell becomes 0 (= not in any zone).
 
-    outletsmapnp : 2D numpy gauge map (pcr2numpy of the spatialId, nan outside)
+    outletsmapnp : 2D numpy zone map (pcr2numpy of the spatialId, nan outside)
     maskflat     : MaskInfo.info.maskflat (True = outside the model domain)
-    n_codes      : number of distinct gauge codes (self._ncodesId)
+    n_codes      : number of distinct zone codes (self._ncodesId)
 
     Returns (zone_codes, n_codes) for ek_sample_zone_means /
     ek_zone_mean_at_gauges. Kept next to the sampling helper so all earthkit
@@ -362,10 +391,12 @@ def compute_gauge_zone_codes(outletsmapnp, maskflat, n_codes):
     return zone_codes, int(n_codes)
 
 
-def ek_sample_zone_means(tss_obj, array_1d):
-    """ Standalone numpy replacement for TimeoutputTimeseries.sample() on
-    MULTI-CELL gauge zones (the pcraster.areaaverage(expr, spatialId) path),
-    operating on the 1D compressed array without any 2D map round-trip.
+def ek_sample_zone_means(tss_obj, array_1d, cells_only=False):
+    """ numpy equivalent of TimeoutputTimeseries.sample() for the case where the
+    series cannot use the single-cell fast path: multi-cell zones (gauges,
+    sites, lakes, reservoirs, polders, catchments) or a code absent from the
+    domain (the pcraster.areaaverage(expr, spatialId) path), operating on the
+    1D compressed array without any 2D map round-trip.
 
     tss_obj must carry the zone attributes prepared in
     TimeoutputTimeseries.__init__ via compute_gauge_zone_codes
@@ -374,17 +405,24 @@ def ek_sample_zone_means(tss_obj, array_1d):
     output precision, verified against the engine in
     tests/test_earthkit_network.py), invalid/NaN stored as Decimal('NaN')
     (written as 1e31), and the tss file written on the final time step.
+    cells_only : if True, array_1d already holds only the values at the zone
+                 cells (tss_obj._ek_zone_cell_index[0]), not the full
+                 compressed grid.
     """
     arrayRowPos = tss_obj._userModel.currentTimeStep() - tss_obj._userModel.firstTimeStep()
     # tss header datatype: the .sample() path records the expression's
     # PCRaster dataType; for the Scalar series routed here it is 'VALUESCALE.Scalar'.
     if tss_obj._spatialDatatype is None:
         tss_obj._spatialDatatype = 'VALUESCALE.Scalar'
-    vals = np.asarray(array_1d, dtype=np.float64)
+    zone_index = getattr(tss_obj, '_ek_zone_cell_index', None)
+    if zone_index is None:
+        zone_index = ek_zone_cell_index(tss_obj._ek_zone_codes, tss_obj._ek_n_codes)
+        tss_obj._ek_zone_cell_index = zone_index
+    # only the (few) zone cells are read: pick them out, never the whole grid
+    vals = np.asarray(array_1d) if cells_only else np.asarray(array_1d)[zone_index[0]]
     # per-zone mean over the zone cells (entry 0 = not-a-zone, discarded)
     with np.errstate(invalid='ignore'):
-        zone_means = ek_zone_mean_at_gauges(None, vals, tss_obj._ek_zone_codes,
-                                            tss_obj._ek_n_codes)
+        zone_means = ek_zone_mean_from_zone_cells(vals, zone_index)
     row = tss_obj._sampleValues[arrayRowPos]
     nan = Decimal("NaN")
     # map each gauge code to its column: codesId[k] is the k-th code

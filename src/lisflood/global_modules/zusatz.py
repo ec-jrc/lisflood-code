@@ -33,7 +33,7 @@ import numpy as np
 from .decorators import counted
 from .settings import datetoint, LisSettings, MaskInfo, MaskAreaInfo
 from .errors import LisfloodError, LisfloodFileError, LisfloodWarning
-from .earthkit_network import compute_gauge_zone_codes
+from .earthkit_network import compute_gauge_zone_codes, ek_zone_cell_index
 
 
 MAX_READ_TRIALS = 100 # max number of trial allowed re-read an input file: to avoid crashes due to temporary network interruptions
@@ -396,18 +396,19 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
 
             # --- Fast 1D sampling support (see sample_compressed) -------------
             # The inherited .sample() builds a full 2D PCRaster map (via
-            # decompress -> numpy2pcr, ~50-136 ms/call on a global grid) only so
+            # decompress -> numpy2pcr) only so
             # pcraster.areaaverage(expression, spatialId) can average the value
-            # over each gauge zone and read it at the gauge cell. When every
-            # gauge id occupies a SINGLE cell, that zone-average is exactly the
-            # value at that cell, so we can read it directly from the 1D
+            # over each zone and read it at the zone cell. When every
+            # code (gauge, site, lake, reservoir, ...) occupies a SINGLE cell,
+            # that zone-average is exactly the value at that cell, so we can
+            # read it directly from the 1D
             # compressed state array and skip the map conversion entirely.
-            # We precompute, per gauge (in _codesId order), the index into the
-            # 1D compressed array; and a flag that is True only when all gauge
+            # We precompute, per code (in _codesId order), the index into the
+            # 1D compressed array; and a flag that is True only when all
             # zones are single-cell (otherwise callers must use the PCRaster
             # path to preserve the areaaverage/areamajority semantics).
-            self._compressed_sampling_ok = False
-            self._sample_compressed_idx = None
+            self._single_cell_fast_path_ok = False
+            self._single_cell_idx = None
             if self._spatialId.isSpatial():
                 try:
                     maskinfo = MaskInfo.instance()
@@ -440,22 +441,22 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
                             ok = False
                             idx.append(-1)
                     if ok:
-                        self._sample_compressed_idx = np.asarray(idx, dtype=np.int64)
-                        self._compressed_sampling_ok = True
+                        self._single_cell_idx = np.asarray(idx, dtype=np.int64)
+                        self._single_cell_fast_path_ok = True
                     else:
-                        self._sample_compressed_idx = None
-                        self._compressed_sampling_ok = False
+                        self._single_cell_idx = None
+                        self._single_cell_fast_path_ok = False
                 except Exception:
-                    self._compressed_sampling_ok = False
-                    self._sample_compressed_idx = None
+                    self._single_cell_fast_path_ok = False
+                    self._single_cell_idx = None
 
                 # --- earthkit/numpy zone-mean support (useEarthkitHydro) -----
-                # Zone codes over the compressed cells (0 = not a gauge cell),
+                # Zone codes over the compressed cells (0 = cell not in any zone),
                 # used by earthkit_network.ek_sample_zone_means as the numpy
                 # equivalent of the inherited .sample()'s
                 # pcraster.areaaverage(expr, spatialId) fallback for multi-cell
-                # gauge zones (no 2D map round-trip). Checked against the
-                # engine in tests/test_earthkit_network.py.
+                # zones or codes absent from the domain (no 2D map round-trip).
+                # Checked against the engine in tests/test_earthkit_network.py.
                 try:
                     if self._spatialId.isSpatial():
                         maskinfo_ek = MaskInfo.instance()
@@ -463,6 +464,9 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
                             compute_gauge_zone_codes(outletsmapnp,
                                                      maskinfo_ek.info.maskflat,
                                                      self._ncodesId))
+                        # list of the zone cells, built once (zones never change)
+                        self._ek_zone_cell_index = ek_zone_cell_index(self._ek_zone_codes,
+                                                                  self._ek_n_codes)
                     else:
                         self._ek_zone_codes = None
                         self._ek_n_codes = 0
@@ -490,15 +494,15 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
             value = Decimal("NaN")
         return value
 
-    def sample_compressed(self, array_1d, pre_gathered=False):
-        """Fast equivalent of .sample() that reads gauge values directly from the
+    def sample_compressed(self, array_1d, cells_only=False):
+        """Fast equivalent of .sample() that reads the values at the zone cells directly from the
         1D compressed state array, avoiding the decompress -> numpy2pcr full-map
         conversion.
 
-        Only valid when self._compressed_sampling_ok is True, i.e. every gauge
-        id occupies a single cell (so the inherited .sample()'s per-zone
+        Only valid when self._single_cell_fast_path_ok is True, i.e. every gauge
+        code occupies a single cell (so the inherited .sample()'s per-zone
         pcraster.areaaverage reduces to that cell's value). The caller
-        (output.py) is responsible for checking _compressed_sampling_ok and
+        (output.py) is responsible for checking _single_cell_fast_path_ok and
         falling back to .sample(decompress(...)) otherwise, and for using this
         path only for Scalar/Directional (areaaverage) series.
 
@@ -506,9 +510,9 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
         precision so the %14g tss formatting is identical to the .sample() path.
         Invalid / NaN values are stored as Decimal('NaN') (written as 1e31),
         exactly as .sample() does for an invalid cellvalue.
-        With pre_gathered=True, array_1d already holds only the gauge-cell
-        values (one per gauge, in gauge order), i.e. the result of indexing
-        the full array with the gauge index array.
+        With cells_only=True, array_1d already holds only the values at the
+        series cells (one per code, in code order), i.e. the result of indexing
+        the full array with self._single_cell_idx.
         """
         arrayRowPos = self._userModel.currentTimeStep() - self._userModel.firstTimeStep()
         # tss header datatype: the .sample() path records the expression's
@@ -522,7 +526,7 @@ class TimeoutputTimeseries(TimeoutputTimeseries):
         # must hold a Python float (valid) or Decimal('NaN') (invalid) so that
         # _writeTssFile can distinguish them (1e31 vs %14g) - exactly as the
         # inherited .sample() stores them.
-        gathered = vals if pre_gathered else vals[self._sample_compressed_idx]
+        gathered = vals if cells_only else vals[self._single_cell_idx]
         finite = np.isfinite(gathered)
         nan = Decimal("NaN")
         for col in range(self._ncodesId):

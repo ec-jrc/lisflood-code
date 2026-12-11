@@ -33,7 +33,9 @@ from lisflood.global_modules.earthkit_network import (
     ek_upstream_sum,
     ek_upstream_sum_batch,
     ek_weighted_fill,
+    ek_zone_mean_from_zone_cells,
     ek_zone_mean_at_gauges,
+    ek_zone_cell_index,
     get_earthkit_network,
 )
 
@@ -225,8 +227,8 @@ class TestUpstreamSumBatchKernel:
 
 
 class TestPreweightedBuffer:
-    """Buffered (pre-weighted) path and gather-first sampling must equal the
-    stack + weight-multiply + full-grid cast path bit-for-bit."""
+    """The pre-weighted buffer path must equal the stack + weight-multiply path
+    exactly."""
 
     @staticmethod
     def _setup(nrows, ncols, seed):
@@ -263,25 +265,6 @@ class TestPreweightedBuffer:
         with pytest.raises(ValueError):
             ek_upstream_sum_batch(net, np.ones((2, n_nodes - 5)), preweighted=True)
 
-    @requires_earthkit
-    @pytest.mark.parametrize('mp', [np.float32, np.float64])
-    def test_gather_first_equals_full_grid_cast(self, mp):
-        net, n_nodes = self._setup(23, 31, 3)
-        rng = np.random.default_rng(7)
-        weights = rng.random(n_nodes) * 1e3 + 1.0
-        inv_up = 1.0 / ek_upstream_sum(net, weights)
-        fields = [rng.random(n_nodes) * 1e3 for _ in range(4)]
-        buf = np.empty((len(fields), n_nodes), dtype=np.float64)
-        tot = ek_upstream_sum_batch(net, ek_weighted_fill(buf, fields, weights),
-                                    preweighted=True)
-        idx = np.sort(rng.choice(n_nodes, size=25, replace=False)).astype(np.int64)
-        for k in range(len(fields)):
-            full = (tot[k] * inv_up).astype(mp, copy=False)
-            gathered = (tot[k, idx] * inv_up[idx]).astype(mp, copy=False)
-            assert np.array_equal(gathered, full[idx])
-            # what sample_compressed stores (float32 cast of the model array)
-            assert np.array_equal(gathered.astype(np.float32),
-                                  full.astype(np.float32)[idx])
 class TestZoneMeans:
 
     def test_zone_mean_matches_numpy_oracle(self):
@@ -368,3 +351,55 @@ class TestEkSampleZoneMeans:
             tss.current_step[0] = step
             ek_sample_zone_means(tss, np.array(vals, dtype=np.float64))
         assert tss.written == [3]
+
+
+
+class TestZoneMeanFromZoneCells:
+    """Zone means computed from the values at the zone cells only must equal the
+    full-grid zone means exactly."""
+
+    @pytest.mark.parametrize('dtype', [np.float32, np.float64])
+    @pytest.mark.parametrize('n_codes', [3, 60])
+    def test_matches_zone_mean_at_gauges_on_full_grid(self, dtype, n_codes):
+        rng = np.random.default_rng(7)
+        n = 5000
+        codes = np.zeros(n, dtype=np.int64)
+        cells = rng.choice(n, 300, replace=False)
+        # non-contiguous codes; 99 is never used, 3 may be absent
+        codes[cells] = rng.choice([5, 17, 42], cells.size)
+        field = (rng.standard_normal(n) * 1e3).astype(dtype)
+        field[cells[:5]] = np.nan
+        field[cells[5:8]] = np.inf
+        field[cells[8:10]] = -np.inf
+        field[cells[10:30]] *= -1
+        full = ek_zone_mean_at_gauges(None, field, codes, n_codes)
+        zi = ek_zone_cell_index(codes, n_codes)
+        new = ek_zone_mean_from_zone_cells(field[zi[0]], zi)
+        assert full.shape == new.shape
+        assert np.array_equal(full, new, equal_nan=True)
+
+    def test_no_zone_cells_matches_zone_mean_at_gauges(self):
+        codes = np.zeros(10, dtype=np.int64)
+        field = np.arange(10.0)
+        zi = ek_zone_cell_index(codes, 2)
+        assert np.array_equal(
+            ek_zone_mean_at_gauges(None, field, codes, 2),
+            ek_zone_mean_from_zone_cells(field[zi[0]], zi), equal_nan=True)
+
+
+    def test_sample_zone_means_cells_only_equals_full(self):
+        gauge_map = np.array([[5.0, 5.0], [np.nan, 17.0]])
+        zone_codes, n_codes = compute_gauge_zone_codes(
+            gauge_map, np.zeros(4, dtype=bool), 2)
+        vals = np.array([1.5, 2.5, 9.0, 8.0])
+        out = []
+        for pre in (False, True):
+            tss = TestEkSampleZoneMeans._fake_tss(
+                zone_codes, n_codes, [5, 17], n_rows=1, final_step=99)
+            if pre:
+                zi = ek_zone_cell_index(zone_codes, n_codes)
+                ek_sample_zone_means(tss, vals[zi[0]], cells_only=True)
+            else:
+                ek_sample_zone_means(tss, vals)
+            out.append(list(tss._sampleValues[0]))
+        assert out[0] == out[1] == [2.0, 8.0]

@@ -328,7 +328,8 @@ class routing(HydroModule):
         self.var.InvChanLength = 1 / self.var.ChanLength
         # Inverse of channel length [1/m]
         self.var.FlowVelocitySinuosityFactor = np.minimum(np.sqrt(self.var.PixelArea) * self.var.InvChanLength, 1)
-        # static sinuosity reduction applied to the flow velocity (computed once)
+        # sinuosity factor for the flow velocity: pixel side length / channel length, capped at 1
+        # (static in time)
 
         # Following calculations are needed to calculate Alpha parameter in kinewave.
         # Alpha currently fixed at half of bankfull depth (this may change in future versions!)

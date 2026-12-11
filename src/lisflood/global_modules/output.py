@@ -1094,47 +1094,52 @@ class outputTssMap(object):
                     pass
                 sys.stdout.write("\n")
 
-            # earthkit/numpy fast path (opt-in useEarthkitHydro): the
+            # earthkit/numpy path (opt-in useEarthkitHydro): the
             # how=='total' series (the upstream-accumulation family) all share
             # the same network and node_weights and differ only by field, so
-            # collect their fields in one pass and issue a SINGLE batched
-            # upstream accumulation for the whole step instead of one traversal
-            # per series. The batch axis is a pure outer vectorization, so each
-            # per-series result is bit-identical to the scalar path.
-            _fused_changed = {}
-            _fused_gauge = {}
+            # their fields are collected and accumulated upstream in a SINGLE
+            # batched call per step, not one traversal
+            # per series. Each series is accumulated independently.
+            _upstream_mean_full_grid = {}
+            _upstream_mean_single_cells = {}
+            _upstream_mean_zone_cells = {}
             if option['useEarthkitHydro'] and earthkit_available():
-                _fused_fields = []
-                _fused_keys = []
+                _batch_fields = []
+                _batch_series_names = []
                 for tss in report_time_serie_act:
                     _how = report_time_serie_act[tss].operation[0] if len(report_time_serie_act[tss].operation) else ''
                     if _how == 'total':
                         _what = 'self.var.' + report_time_serie_act[tss].output_var
                         _x_1d = eval(_what)
-                        _fused_fields.append(np.asarray(_x_1d))
-                        _fused_keys.append(tss)
-                if _fused_fields:
+                        _batch_fields.append(np.asarray(_x_1d))
+                        _batch_series_names.append(tss)
+                if _batch_fields:
                     _net = self._ek_network()
                     # persistent (n_series, n_nodes) buffer: fields*weights are
                     # written straight into it and accumulated in place
-                    _shape = (len(_fused_fields), _fused_fields[0].shape[0])
+                    _shape = (len(_batch_fields), _batch_fields[0].shape[0])
                     _buf = getattr(self, '_ek_batch_buf', None)
                     if _buf is None or _buf.shape != _shape:
                         _buf = np.empty(_shape, dtype=np.float64)
                         self._ek_batch_buf = _buf
-                    ek_weighted_fill(_buf, _fused_fields, self.var.EkPixelArea)
+                    ek_weighted_fill(_buf, _batch_fields, self.var.EkPixelArea)
                     _tot = ek_upstream_sum_batch(_net, _buf, preweighted=True)
                     _mp = model_precision()
-                    for _k, _key in enumerate(_fused_keys):
+                    for _k, _key in enumerate(_batch_series_names):
                         _t = self.var.Tss[_key]
-                        _idx = getattr(_t, '_sample_compressed_idx', None)
-                        if getattr(_t, '_compressed_sampling_ok', False) and _idx is not None:
-                            # only the gauge cells are read downstream:
-                            # gather first, then the same multiply and cast
-                            _fused_gauge[_key] = (_tot[_k, _idx] * self.var.EkInvUpArea[_idx]).astype(
+                        _idx = getattr(_t, '_single_cell_idx', None)
+                        if getattr(_t, '_single_cell_fast_path_ok', False) and _idx is not None:
+                            # only the series cells are reported: divide by the
+                            # upstream area and cast at those cells only
+                            _upstream_mean_single_cells[_key] = (_tot[_k, _idx] * self.var.EkInvUpArea[_idx]).astype(
+                                _mp, copy=False)
+                        elif getattr(_t, '_ek_zone_cell_index', None) is not None:
+                            # multi-cell zones: same, at the cells of all zones
+                            _zidx = _t._ek_zone_cell_index[0]
+                            _upstream_mean_zone_cells[_key] = (_tot[_k, _zidx] * self.var.EkInvUpArea[_zidx]).astype(
                                 _mp, copy=False)
                         else:
-                            _fused_changed[_key] = (_tot[_k] * self.var.EkInvUpArea).astype(
+                            _upstream_mean_full_grid[_key] = (_tot[_k] * self.var.EkInvUpArea).astype(
                                 _mp, copy=False)
             for tss in report_time_serie_act:
                 # report time series
@@ -1154,11 +1159,16 @@ class outputTssMap(object):
                         what = 'changed'
                     elif how == 'total':
                         # distribute the pre-batched upstream sum for this series
-                        if tss in _fused_gauge:
-                            # gauge-cell values only (single-cell gauges)
-                            self.var.Tss[tss].sample_compressed(_fused_gauge[tss], pre_gathered=True)
+                        if tss in _upstream_mean_single_cells:
+                            # values at the series cells only (single-cell zones)
+                            self.var.Tss[tss].sample_compressed(_upstream_mean_single_cells[tss], cells_only=True)
                             continue
-                        changed = _fused_changed[tss]
+                        if tss in _upstream_mean_zone_cells:
+                            # values at the zone cells only (multi-cell zones or code outside the domain)
+                            from .earthkit_network import ek_sample_zone_means
+                            ek_sample_zone_means(self.var.Tss[tss], _upstream_mean_zone_cells[tss], cells_only=True)
+                            continue
+                        changed = _upstream_mean_full_grid[tss]
                         what = 'changed'
                 else:
                     if how == 'mapmaximum':
@@ -1172,17 +1182,16 @@ class outputTssMap(object):
                 # Fast path: when every gauge is a single cell, the inherited
                 # .sample()'s per-zone areaaverage equals the gauge-cell value,
                 # so read it straight from the 1D array and skip the
-                # decompress -> numpy2pcr full-map conversion (~50-136 ms/call on
-                # a global grid). Only for Scalar series (the areaaverage branch);
+                # decompress -> numpy2pcr full-map conversion. Only for Scalar series (the areaaverage branch);
                 # a 1D numpy array implies Scalar/Directional here. Falls back to
-                # the exact PCRaster path otherwise (e.g. multi-cell gauge zones,
+                # the exact PCRaster path otherwise (e.g. multi-cell zones,
                 # non-spatial gauges, or non-ndarray values).
-                if getattr(tss_obj, '_compressed_sampling_ok', False) and isinstance(value_1d, np.ndarray):
+                if getattr(tss_obj, '_single_cell_fast_path_ok', False) and isinstance(value_1d, np.ndarray):
                     tss_obj.sample_compressed(value_1d)
                 elif option['useEarthkitHydro'] and earthkit_available() and \
                         getattr(tss_obj, '_ek_zone_codes', None) is not None and \
                         isinstance(value_1d, np.ndarray):
-                    # multi-cell gauge zones: numpy zone-mean (equivalent of the
+                    # multi-cell zones or codes absent from the domain: numpy zone-mean (equivalent of the
                     # .sample() -> pcraster.areaaverage fallback), still without
                     # any 2D map round-trip
                     from .earthkit_network import ek_sample_zone_means
