@@ -19,10 +19,12 @@ from __future__ import absolute_import, print_function
 import os
 import shutil
 
+import numpy as np
 import pytest
 
 from lisflood.global_modules.settings import LisSettings
 from lisflood.main import lisfloodexe
+from lisflood.hydrological_modules.waterabstraction import waterabstraction
 
 from .test_utils import setoptions, mk_path_out, ETRS89TestCase
 
@@ -73,9 +75,40 @@ class TestCatch(ETRS89TestCase):
                                            'PathOut': output_dir})
         mk_path_out(output_dir)
         lisfloodexe(settings)
-        
-    def test_output_daily(self):
+
+    @pytest.fixture
+    def check_irrigation_allocation(self, monkeypatch):
+        original = waterabstraction.dynamic
+        checked = [False]
+
+        def check(module):
+            var = module.var
+            iveg = var.vegetation.index('Irrigated_prescribed')
+            fraction = var.SoilFraction.values[iveg]
+            active = fraction > 0
+            before_a = var.W1a.values[iveg].copy()
+            before_b = var.W1b.values[iveg].copy()
+            deficit_a = np.maximum(var.WFilla - before_a, 0)
+            deficit_b = np.maximum(var.WFillb - before_b, 0)
+
+            original(module)
+
+            supply = (var.abstraction_SwGw_actual_irrigation_M3[active]
+                      * var.M3toMM[active] / fraction[active])
+            fill_a = np.minimum(supply, deficit_a[active])
+            fill_b = np.minimum(supply - fill_a, deficit_b[active])
+            np.testing.assert_allclose(var.W1a.values[iveg, active] - before_a[active],
+                                       fill_a, rtol=0, atol=1e-7)
+            np.testing.assert_allclose(var.W1b.values[iveg, active] - before_b[active],
+                                       fill_b, rtol=0, atol=1e-7)
+            checked[0] |= bool(np.any(active & (before_a > var.WFilla) & (deficit_b > 0)))
+
+        monkeypatch.setattr(waterabstraction, 'dynamic', check)
+        return checked
+
+    def test_output_daily(self, check_irrigation_allocation):
         self.run('86400', '02/01/2016 06:00', '02/07/2016 06:00')
+        assert check_irrigation_allocation[0]
         self.compare_reference('dis', check='map', step_length='86400')
         self.compare_reference('dis', check='tss', step_length='86400')
         self.compare_reference('chanq', check='tss', step_length='86400')
@@ -102,8 +135,9 @@ class TestCatch(ETRS89TestCase):
         # the field median) while catching any real regression.
         self.compare_reference('FlowMomentum', check='map', step_length='86400', atol=5.0, rtol=1e-4)
 
-    def test_output_6h(self):
+    def test_output_6h(self, check_irrigation_allocation):
         self.run('21600', '02/01/2016 06:00', '02/07/2016 06:00')
+        assert check_irrigation_allocation[0]
         self.compare_reference('dis', check='map', step_length='21600')
         self.compare_reference('dis', check='tss', step_length='21600')
         self.compare_reference('chanq', check='tss', step_length='21600')
