@@ -232,17 +232,17 @@ class XarrayChunked():
         if time_chunk != 'auto' and time_chunk is not None:
             time_chunk = int(time_chunk)
         data_path = data_path + ".nc" if not data_path.endswith('.nc') else data_path
-        # Forcing decode precision. Default float64 keeps the historical
-        # mask_and_scale=True decode, bit-identical. When modelPrecision=float32
-        # (opt-in), decode the forcing NATIVELY in float32: open raw (no decode),
-        # retype the CF scale_factor/add_offset to float32, then xr.decode_cf ->
-        # xarray runs the WHOLE decode (scale/offset + fill mask) in float32,
-        # halving the per-element decode cost (_scale_offset_decoding/_apply_mask/
-        # astype) AND letting the forcing meet float32 model state with no upcast.
+        # Forcing decode precision. With modelPrecision=float64 the file is opened
+        # with the standard CF decode (mask_and_scale=True). With
+        # modelPrecision=float32 the file is opened raw, the floating CF
+        # scale_factor/add_offset attributes are retyped to float32 and
+        # xr.decode_cf then runs the whole decode (scale/offset and fill mask) in
+        # float32, so packed forcing is decoded directly in the model dtype.
         # decode_cf restores scale_factor/add_offset into .encoding, so the
-        # valid_min/max scaling below is unchanged; forcing is read-only input and
-        # the int16xscale packing carries far fewer significant digits than float32,
-        # so no real precision is lost (verified within reference tolerance).
+        # valid_min/max scaling below uses the same attributes in both modes.
+        # This branch only selects the decode precision of packed/scaled files; the
+        # final dtype of every floating forcing is set by the cast to the model dtype
+        # below (after compress_xarray).
         from .parallelization import get_model_dtype
         _f32_forcing = (get_model_dtype() == np.float32)
         try:
@@ -322,6 +322,14 @@ class XarrayChunked():
             valid_max_scaled = (da.attrs['valid_max']*scale_factor+add_offset) if 'valid_max' in da.attrs else None
 
         self.dataset = compress_xarray(mask, crop, da, var_name, valid_min_scaled, valid_max_scaled, func_x, func_y) # final dataset to store
+        # Cast to the model dtype: sets the dtype of the forcing delivered to the model in both
+        # precisions (float32 forcing is promoted in float64 mode, float64 forcing is cast down in
+        # float32 mode). The cast is part of the lazy chunk computation, so it is applied once per
+        # time chunk when the chunk is loaded (in the prefetch thread when prefetch is on) and every
+        # per-step slice already has the model dtype. It is a no-op when the decode already produced
+        # the model dtype (e.g. packed files in float32 mode, see the decode branch above).
+        if np.issubdtype(self.dataset.dtype, np.floating):
+            self.dataset = self.dataset.astype(get_model_dtype(), copy=False)
 
         # initialise class variables and load first chunk
         # (self.prefetch must exist before init_chunks: load_next_chunk reads it;
