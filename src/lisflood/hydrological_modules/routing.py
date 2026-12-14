@@ -1029,7 +1029,7 @@ class routing(HydroModule):
             # from the state of the last sub-step only.
             if NoRoutingExecuted == (self.var.NoRoutSteps - 1):
                 tmpLocalVarTotalCrossSectionArea = np.maximum(self.var.ChanM3 * self.var.InvChanLength, 0.01)  # added prefix tmpLocalVar to avoid confusion with self.var.TotalCrossSectionArea
-                self.var.FlowVelocity = np.minimum(self.var.ChanQKin/tmpLocalVarTotalCrossSectionArea, 0.36*self.var.ChanQKin**0.24)
+                self.var.FlowVelocity = routing_helper.flow_velocity(self.var.ChanQKin, tmpLocalVarTotalCrossSectionArea)
                 # Channel velocity (m/s); dividing Q (m3/s) by CrossSectionArea (m2)
                 # avoid extreme velocities by using the Wollheim 2006 equation
                 # assume 0.1 for upstream areas (outside ChanLdd)
@@ -1081,14 +1081,14 @@ class routing(HydroModule):
         # Calling function to solve kinematic routing
         #####
 
-        self.var.ChanM3Kin = self.var.ChanLength * self.var.ChannelAlpha * self.var.ChanQKin**self.var.Beta
+        self.var.ChanM3Kin = routing_helper.channel_m3_from_q(self.var.ChanLength, self.var.ChannelAlpha, self.var.ChanQKin, self.var.Beta)
         # Water storage volume in the channel at end of computation step (at t+dt) (instant)
 
         self.var.ChanM3Kin = np.maximum(self.var.ChanM3Kin, 0.0)
         # Check for negative volumes at the end of computation step
         # Volume at time t+dt
 
-        self.var.ChanQKin = (self.var.ChanM3Kin * self.var.InvChanLength * self.var.InvChannelAlpha) ** (self.var.InvBeta)
+        self.var.ChanQKin = routing_helper.q_from_channel_m3(self.var.ChanM3Kin, self.var.InvChanLength, self.var.InvChannelAlpha, self.var.InvBeta)
         # Correct for negative discharge at the end of computation step (instant)
         # Outflow (x+dx) at time t+dt
 
@@ -1133,13 +1133,13 @@ class routing(HydroModule):
         self.river_router.kinematicWaveRouting(self.var.ChanQKinAvgDt, self.var.ChanQKin, self.var.Sideflow1Chan, "main_channel")
         # sef.var.ChanQKin is outflow (x+dx) from main channel at time t in input and at time t+dt in output (instant)
         # sef.var.ChanQKinAvgDt is average outflow (x+dx) from main channel during time dt (average)
-        self.var.ChanM3Kin = self.var.ChanLength * self.var.ChannelAlpha * self.var.ChanQKin ** self.var.Beta
+        self.var.ChanM3Kin = routing_helper.channel_m3_from_q(self.var.ChanLength, self.var.ChannelAlpha, self.var.ChanQKin, self.var.Beta)
         # Volume in main channel at end of computation step (at t+dt) (instant)
 
         self.var.ChanM3Kin = np.maximum(self.var.ChanM3Kin, 0.0)
         # Check for negative volumes at the end of computation step in main channel
         # Volume in main channel at t+dt
-        self.var.ChanQKin = (self.var.ChanM3Kin * self.var.InvChanLength * self.var.InvChannelAlpha) ** (self.var.InvBeta)
+        self.var.ChanQKin = routing_helper.q_from_channel_m3(self.var.ChanM3Kin, self.var.InvChanLength, self.var.InvChannelAlpha, self.var.InvBeta)
         # Correct negative discharge in main channel at the end of computation step
         # Outflow (x+dx) at t+dt (instant)
 
@@ -1149,7 +1149,7 @@ class routing(HydroModule):
         # sef.var.Chan2QKin is (virtual) total outflow (x+dx) at time t in input and at time t+dt in output (instant)
         # (same channel geometry but using increased Manninig coeff)
         # sef.var.Chan2QKinAvgDt is (virtual) average total outflow (x+dx) from second line channel during time dt (average)
-        self.var.Chan2M3Kin = self.var.ChanLength * self.var.ChannelAlpha2 * self.var.Chan2QKin ** self.var.Beta
+        self.var.Chan2M3Kin = routing_helper.channel_m3_from_q(self.var.ChanLength, self.var.ChannelAlpha2, self.var.Chan2QKin, self.var.Beta)
         # Total (virtual) volume of water in river channel when second routing line is active
         # (same channel geometry but using increased Manninig coeff)
 
@@ -1162,7 +1162,7 @@ class routing(HydroModule):
         self.var.CrossSection2Area = routing_helper.split_cross_section_area_above_bankfull(self.var.Chan2M3Kin, self.var.Chan2M3Start, self.var.InvChanLength)
         # Compute cross-section area above bankfull for second line of routing
 
-        self.var.Chan2QKin = (self.var.Chan2M3Kin * self.var.InvChanLength * self.var.InvChannelAlpha2) ** (self.var.InvBeta)
+        self.var.Chan2QKin = routing_helper.q_from_channel_m3(self.var.Chan2M3Kin, self.var.InvChanLength, self.var.InvChannelAlpha2, self.var.InvBeta)
         # (virtual) total outflow (at x + dx) at time t + dt (instant) for second line of routing (using increased Manninig coeff)
         # Correct negative discharge at the end of computation step in second line
 

@@ -90,9 +90,7 @@ class transmission(HydroModule):
             #TransOut = np.where(self.var.UpTrans,
             #            (self.var.ChanQAvgDt ** self.var.TransPower2 - self.var.TransSub)
             #            ** self.var.TransPower1, self.var.ChanQAvgDt)
-            TransOut = np.where(self.var.UpTrans,
-                        (self.var.ChanQAvgDt ** (1.0 / self.var.TransPower1) - self.var.TransSub)
-                        ** self.var.TransPower1, self.var.ChanQAvgDt)                                         
+            TransOut = routing_helper.trans_out(self.var.ChanQAvgDt, self.var.UpTrans, self.var.TransSub, self.var.TransPower1)
             # transmission loss (equation: Rao and Maurer 1996, Water Resources
             # Bulletin Vol 32, No.6)
 

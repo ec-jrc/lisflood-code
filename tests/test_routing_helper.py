@@ -111,3 +111,53 @@ class TestRoutingHelper:
         assert same(helper.sideflow_kinematic(S, is_kin, InvL, 1 / 3600.0), np.where(is_kin, S * InvL * (1 / 3600.0), 0))
         Q1, Q2, QLimit = (flow(rng).astype(np.float32) for _ in range(3))
         assert same(helper.split_total_outflow(Q1, Q2, QLimit), np.maximum(Q1 + Q2 - QLimit, 0))
+
+
+# ---- Expressions with powers ----
+def discharge(rng):
+    """ Discharge-like values including zeros, denormals, exact powers of two and NaN. """
+    Q = rng.exponential(300.0, N) * (rng.random(N) > 0.1)
+    Q[:8] = [0.0, 5e-324, 1e-310, 1.0, 2.0, 1024.0, 0.5, np.nan]
+    return Q
+
+
+@pytest.fixture(params=[True, False], ids=['compiled', 'numpy'])
+def pow_switch(request, monkeypatch):
+    monkeypatch.setattr(helper, 'USE_COMPILED_POWERS', request.param)
+
+
+@pytest.mark.usefixtures('pow_switch')
+class TestRoutingPow:
+    @pytest.fixture
+    def rng(self):
+        return np.random.default_rng(11)
+
+    @pytest.mark.parametrize('array_exponent', [True, False])
+    def test_channel_storage_and_back(self, rng, array_exponent):
+        Q, L, Alpha = discharge(rng), rng.uniform(1000, 5000, N), rng.uniform(0.5, 5, N)
+        Beta = rng.uniform(0.4, 0.8, N) if array_exponent else 0.6
+        M3 = helper.channel_m3_from_q(L, Alpha, Q, Beta)
+        assert same(M3, L * Alpha * Q ** Beta)
+        InvL, InvAlpha, InvBeta = 1 / L, 1 / Alpha, 1 / Beta
+        assert same(helper.q_from_channel_m3(M3, InvL, InvAlpha, InvBeta), (M3 * InvL * InvAlpha) ** InvBeta)
+
+    @pytest.mark.parametrize('array_exponent', [True, False])
+    def test_trans_out(self, rng, array_exponent):
+        Q, up = discharge(rng), rng.random(N) > 0.3
+        Sub, P = (rng.uniform(0, 1, N), rng.uniform(0.5, 3, N)) if array_exponent else (0.2, 1.5)
+        assert same(helper.trans_out(Q, up, Sub, P), np.where(up, (Q ** (1.0 / P) - Sub) ** P, Q))
+
+    @pytest.mark.parametrize('exponent', [-1.0, 0.5, 2.0])
+    def test_scalar_exponents_numpy_evaluates_without_pow(self, rng, exponent):
+        Q, L, Alpha = rng.exponential(300.0, 100 * N), rng.uniform(1000, 5000, 100 * N), np.ones(100 * N)
+        assert same(helper.channel_m3_from_q(L, Alpha, Q, exponent), L * Alpha * Q ** exponent)
+        up = rng.random(Q.size) > 0.3
+        assert same(helper.trans_out(Q, up, 0.3, exponent), np.where(up, (Q ** (1.0 / exponent) - 0.3) ** exponent, Q))
+
+    def test_flow_velocity(self, rng):
+        Q, Area = discharge(rng), np.maximum(rng.uniform(0, 500, N), 0.01)
+        assert same(helper.flow_velocity(Q, Area), np.minimum(Q / Area, 0.36 * Q ** 0.24))
+
+    def test_float32_operands(self, rng):
+        Q, Area = discharge(rng).astype(np.float32), np.full(N, 3.0, dtype=np.float32)
+        assert same(helper.flow_velocity(Q, Area), np.minimum(Q / Area, 0.36 * Q ** 0.24))

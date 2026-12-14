@@ -14,7 +14,7 @@ selections, transmission loss accumulation) compiled as whole-array expressions.
 Each public function evaluates the compiled kernel when all array operands are float64 (and masks are bool).
 With any other operand dtype (e.g. float32 arrays of modelPrecision=float32) the same expression is evaluated
 by numpy, so that numpy's type promotion of mixed float32/float64 operands is kept.
-Discharge exponent (power) expressions are not part of this module.
+Expressions with powers are in the last section.
 """
 from __future__ import absolute_import, print_function
 import numpy as np
@@ -222,3 +222,87 @@ def transmission_loss_accumulate(TransLossM3Dt, DtRouting, TransLossWBM3, TransC
     TransLossWBM3 += TransLossM3Dt
     TransCum += TransLossM3Dt
     TransLossQ += TransLossM3Dt / DtRouting
+
+# ---------------------------------------------------------------------------
+# Expressions with powers
+# Exponents may be maps (float64 arrays) or scalars. Set USE_COMPILED_POWERS = False to evaluate them with numpy.
+# ---------------------------------------------------------------------------
+USE_COMPILED_POWERS = True
+
+# numpy evaluates array ** scalar with sqrt, square or reciprocal for these exponents, which can differ in the
+# last bit from pow(); such scalar exponents are left to numpy.
+_NUMPY_SPECIAL_SCALAR_EXPONENTS = (-1.0, 0.0, 0.5, 1.0, 2.0)
+
+
+def _is_kernel_exponent(e):
+    """ True for a float64 map, or a float scalar (or 0-d array) that numpy evaluates with the general pow(). """
+    if isinstance(e, np.ndarray) and e.dtype == np.float64 and e.ndim > 0:
+        return True
+    if isinstance(e, (float, np.float64)) or (isinstance(e, np.ndarray) and e.dtype == np.float64):
+        return float(e) not in _NUMPY_SPECIAL_SCALAR_EXPONENTS
+    return False
+
+
+def _use_kernel(arrays, exponents=(), scalars=()):
+    """ True if the compiled kernels apply: switch on, arrays float64, exponents as in _is_kernel_exponent,
+    other scalar operands float64 arrays or float scalars. """
+    if not USE_COMPILED_POWERS:
+        return False
+    if not all(isinstance(a, np.ndarray) and a.dtype == np.float64 for a in arrays):
+        return False
+    if not all(isinstance(s, (float, np.float64)) or (isinstance(s, np.ndarray) and s.dtype == np.float64)
+               for s in scalars):
+        return False
+    return all(_is_kernel_exponent(e) for e in exponents)
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _channel_m3_from_q(ChanLength, ChannelAlpha, Q, Beta):
+    return ChanLength * ChannelAlpha * Q ** Beta
+
+
+def channel_m3_from_q(ChanLength, ChannelAlpha, Q, Beta):
+    """ Channel storage [m3] from discharge Q [m3/s]: ChanLength * ChannelAlpha * Q**Beta. """
+    if _use_kernel((ChanLength, ChannelAlpha, Q), (Beta,)):
+        return _channel_m3_from_q(ChanLength, ChannelAlpha, Q, Beta)
+    return ChanLength * ChannelAlpha * Q ** Beta
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _q_from_channel_m3(M3, InvChanLength, InvChannelAlpha, InvBeta):
+    return (M3 * InvChanLength * InvChannelAlpha) ** InvBeta
+
+
+def q_from_channel_m3(M3, InvChanLength, InvChannelAlpha, InvBeta):
+    """ Discharge [m3/s] from channel storage M3 [m3]: (M3 / (ChanLength * ChannelAlpha))**(1/Beta),
+    with the inverse channel length and inverse alpha as operands. """
+    if _use_kernel((M3, InvChanLength, InvChannelAlpha), (InvBeta,)):
+        return _q_from_channel_m3(M3, InvChanLength, InvChannelAlpha, InvBeta)
+    return (M3 * InvChanLength * InvChannelAlpha) ** InvBeta
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _trans_out(Q, UpTrans, TransSub, TransPower1):
+    return select_float(UpTrans, (Q ** (1.0 / TransPower1) - TransSub) ** TransPower1, Q)
+
+
+def trans_out(Q, UpTrans, TransSub, TransPower1):
+    """ Outflow [m3/s] of a reach with transmission loss (Rao and Maurer 1996) where UpTrans is True; Q elsewhere. """
+    if (_use_kernel((Q,), (TransPower1,), (TransSub,))
+            and (isinstance(TransPower1, np.ndarray) and TransPower1.ndim > 0
+                 or _is_kernel_exponent(1.0 / TransPower1))
+            and isinstance(UpTrans, np.ndarray) and UpTrans.dtype == np.bool_):
+        return _trans_out(Q, UpTrans, TransSub, TransPower1)
+    return np.where(UpTrans, (Q ** (1.0 / TransPower1) - TransSub) ** TransPower1, Q)
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _flow_velocity(Q, CrossSectionArea):
+    return np.minimum(Q / CrossSectionArea, 0.36 * Q ** 0.24)
+
+
+def flow_velocity(Q, CrossSectionArea):
+    """ Flow velocity [m/s]: Q [m3/s] / cross section area [m2], limited by the Wollheim (2006) velocity 0.36 * Q**0.24. """
+    if _use_kernel((Q, CrossSectionArea)):
+        return _flow_velocity(Q, CrossSectionArea)
+    return np.minimum(Q / CrossSectionArea, 0.36 * Q ** 0.24)
