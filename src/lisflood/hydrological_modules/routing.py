@@ -28,6 +28,7 @@ from .reservoir import Reservoir
 from .polder import polder
 from .inflow import inflow
 from .transmission import transmission
+from . import routing_helper
 from .kinematic_wave_parallel import kinematicWave, kwpt
 from .mct import MCTWave
 
@@ -771,7 +772,7 @@ class routing(HydroModule):
                      self.var.AddedTRUN -= np.take(np.bincount(self.var.Catchments, weights=self.var.WUseAddM3Dt.copy()),self.var.Catchments)      
 
             # Sideflow contribution to kinematic and split routing grid cells expressed in [cu m /s / m channel length]
-            SideflowChan = np.where(self.var.IsChannelKinematic, SideflowChanM3 * self.var.InvChanLength * self.var.InvDtRouting,0)
+            SideflowChan = routing_helper.sideflow_kinematic(SideflowChanM3, self.var.IsChannelKinematic, self.var.InvChanLength, self.var.InvDtRouting)
 
             # ************************************************************
             # ***** RIVER ROUTING                         ****************
@@ -824,16 +825,16 @@ class routing(HydroModule):
                 # Combine the two lines of routing together
                 # Store results of split routing
 
-                ChanQ = np.maximum(self.var.ChanQKin + self.var.Chan2QKin - self.var.QLimit, 0)
+                ChanQ = routing_helper.split_total_outflow(self.var.ChanQKin, self.var.Chan2QKin, self.var.QLimit)
                 # (real) total outflow (at x+dx) at time t+dt end of step for the full cross-section (instant)
                 # Main channel routing and above bankfull routing from second line of routing
 
-                ChanM3 = self.var.ChanM3Kin + self.var.Chan2M3Kin - self.var.Chan2M3Start
+                ChanM3 = routing_helper.split_total_storage(self.var.ChanM3Kin, self.var.Chan2M3Kin, self.var.Chan2M3Start)
                 # Total channel storage [m3] = Volume in main channel (ChanM3Kin) + volume above bankfull in second line (Chan2M3Kin - Chan2M3Start)
                 # Total channel storage V at the end of computation step t+dt for full section (instant)
 
                 # cmcheck
-                ChanQAvgDt = np.maximum(self.var.ChanQKinAvgDt + self.var.Chan2QKinAvgDt - self.var.QLimit, 0)
+                ChanQAvgDt = routing_helper.split_total_outflow(self.var.ChanQKinAvgDt, self.var.Chan2QKinAvgDt, self.var.QLimit)
                 # (real) total outflow (at x+dx) at time t+dt end of step for the full cross-section (instant)
                 # Main channel routing and above bankfull routing from second line of routing
 
@@ -855,7 +856,7 @@ class routing(HydroModule):
                 self.var.ChanQAvgDt = ChanQAvgDt    # -> used to calc q0m
 
                 # Sideflow contribution to MCT grid cells expressed in [m3/s]
-                SideflowChanMCT = np.where(self.var.IsChannelMCT, SideflowChanM3 * self.var.InvDtRouting, 0)  #Ql
+                SideflowChanMCT = routing_helper.sideflow_mct(SideflowChanM3, self.var.IsChannelMCT, self.var.InvDtRouting)  #Ql
                 # SideflowChanMCTM3 = np.where(self.var.IsChannelMCT, SideflowChanM3, 0)
 
                 # Solve MCT routing and update current state at MCT pixels
@@ -876,19 +877,8 @@ class routing(HydroModule):
                     ChanQAvgDt_old = self.var.ChanQAvgDt.copy()
 
                 # Case 1: ChanQAvgDt too small relative to ChanQ (flood arrival)
-                mct_avg_too_small = (
-                    self.var.IsChannelMCT &
-                    (self.var.ChanQ > 0.1) &
-                    (self.var.ChanQAvgDt < 0.1 * self.var.ChanQ)
-                )
-                self.var.ChanQAvgDt = np.where(mct_avg_too_small, self.var.ChanQ, self.var.ChanQAvgDt)
                 # Case 2: ChanQAvgDt too large relative to ChanQ (flood recession / cold start)
-                mct_avg_too_large = (
-                    self.var.IsChannelMCT &
-                    (self.var.ChanQAvgDt > 0.1) &
-                    (self.var.ChanQ < 0.1 * self.var.ChanQAvgDt)
-                )
-                self.var.ChanQAvgDt = np.where(mct_avg_too_large, self.var.ChanQ, self.var.ChanQAvgDt)
+                self.var.ChanQAvgDt = routing_helper.mct_clamp_avg(self.var.ChanQ, self.var.ChanQAvgDt, self.var.IsChannelMCT)
                 # Check Q Differences due to clamping
                 if option['repMBTs'] and option['MCTRouting']:
                     delta_avg = self.var.ChanQAvgDt - ChanQAvgDt_old
@@ -908,14 +898,8 @@ class routing(HydroModule):
                 ##################################################################3
                 # checking chanqvagdt and chanq for instability in MCT that can can create issues when using inflows
                 # Only consider elements where ChanQAvgDt >100 or ChanQ >100
-                dismask = (self.var.ChanQ > 100.) | (self.var.ChanQAvgDt > 100.)
                 # Check for ChanQ values that are 10x larger or smaller than ChanQAvgDt
-                too_large = self.var.ChanQ[dismask] > 10 * self.var.ChanQAvgDt[dismask]
-                too_small = self.var.ChanQ[dismask] < 0.1 * self.var.ChanQAvgDt[dismask]
-
-                bad = too_large | too_small
-
-                if np.any(bad):
+                if routing_helper.dismask_warning_flag(self.var.ChanQ, self.var.ChanQAvgDt):
                     warnings.warn(LisfloodWarning("WARNING! At least one ChanQ is >> or << ChanQAvgDt. Consider increasing DtRouting step or using kinematic routing"))
                     # # list 'bad' cells
                     # bad_indices = np.where(dismask)[0][bad]
@@ -1134,27 +1118,16 @@ class routing(HydroModule):
 
         # --- Split sideflow between the two lines of routing ---
         # Ad
-        SideflowRatio = np.where((self.var.ChanM3Kin + self.var.Chan2M3Kin) > 0,
-                                 self.var.ChanM3Kin / (self.var.ChanM3Kin + self.var.Chan2M3Kin), 0.0)
         # Split sideflow between the two lines of routing
-
-        # self.var.Sideflow1Chan = np.where(self.var.ChanM3Kin > self.var.M3Limit, SideflowRatio*SideflowChan, SideflowChan)
-        # This is creating instability because ChanM3Kin can be < M3Limit between two routing sub-steps
-
-        self.var.Sideflow1Chan = np.where(
-            (self.var.ChanM3Kin + self.var.Chan2M3Kin - self.var.Chan2M3Start) > self.var.M3Limit,
-            SideflowRatio * SideflowChan, SideflowChan)
-        # sideflow to the main channel
-
-        self.var.Sideflow1Chan = np.where(np.abs(SideflowChan) < 1e-7, SideflowChan, self.var.Sideflow1Chan)
-        # too small values are avoided
-        Sideflow2Chan = SideflowChan - self.var.Sideflow1Chan
+        # (the main channel gets all of it where the total storage above bankfull is below M3Limit:
+        # a split on ChanM3Kin > M3Limit alone is unstable because ChanM3Kin can be < M3Limit between two routing sub-steps)
+        self.var.Sideflow1Chan = routing_helper.split_sideflow_main_channel(
+            self.var.ChanM3Kin, self.var.Chan2M3Kin, self.var.Chan2M3Start, self.var.M3Limit, SideflowChan)
+        # sideflow to the main channel; too small values are avoided
         # sideflow to the 'second line' channel
-
-        Sideflow2Chan = Sideflow2Chan + self.var.Chan2QStart * self.var.InvChanLength
+        Sideflow2Chan = routing_helper.split_sideflow_second_line(SideflowChan, self.var.Sideflow1Chan, self.var.Chan2QStart, self.var.InvChanLength)
         # as kinematic wave gets slower with less water a constant amount of water has to be added
         # -> add QLimit discharge
-
         # --- Main channel routing ---
 
         self.river_router.kinematicWaveRouting(self.var.ChanQKinAvgDt, self.var.ChanQKin, self.var.Sideflow1Chan, "main_channel")
@@ -1180,14 +1153,13 @@ class routing(HydroModule):
         # Total (virtual) volume of water in river channel when second routing line is active
         # (same channel geometry but using increased Manninig coeff)
 
-        FldpM3 = self.var.Chan2M3Kin - self.var.Chan2M3Start
-        # Water volume over bankfull
-        self.var.Chan2M3Kin = np.where(FldpM3 < 0.0, self.var.Chan2M3Start, self.var.Chan2M3Kin)
+        # Water volume over bankfull is Chan2M3Kin - Chan2M3Start
+        self.var.Chan2M3Kin = routing_helper.split_second_line_storage(self.var.Chan2M3Kin, self.var.Chan2M3Start)
         # Check for negative volume over bankfull at the end of routing step for second line of routing
         # Total (virtual) volume for second line of routing cannot be smaller than the bankfull volume for the second line
         # of routing aka the bankfull volume calculated with increased Manning coeff (Chan2M3Start)
 
-        self.var.CrossSection2Area = (self.var.Chan2M3Kin - self.var.Chan2M3Start) * self.var.InvChanLength
+        self.var.CrossSection2Area = routing_helper.split_cross_section_area_above_bankfull(self.var.Chan2M3Kin, self.var.Chan2M3Start, self.var.InvChanLength)
         # Compute cross-section area above bankfull for second line of routing
 
         self.var.Chan2QKin = (self.var.Chan2M3Kin * self.var.InvChanLength * self.var.InvChannelAlpha2) ** (self.var.InvBeta)
