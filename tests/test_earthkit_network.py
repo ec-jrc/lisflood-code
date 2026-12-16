@@ -32,7 +32,10 @@ from lisflood.global_modules.earthkit_network import (
     ek_sample_zone_means,
     ek_upstream_sum,
     ek_upstream_sum_batch,
+    ek_weighted_fill,
+    ek_zone_mean_from_zone_cells,
     ek_zone_mean_at_gauges,
+    ek_zone_cell_index,
     get_earthkit_network,
 )
 
@@ -139,6 +142,129 @@ class TestUpstreamSumBatch:
             ek_upstream_sum_batch(net, transposed, node_weights=weights)
 
 
+def confluent_ldd(nrows, ncols, seed):
+    """Random acyclic Ldd with many confluences: every cell flows S, SE or E
+    (pcr codes 2, 3, 6); last row flows E, last column flows S, corner pit."""
+    rng = np.random.default_rng(seed)
+    ldd = rng.choice([2, 3, 6], size=(nrows, ncols)).astype(np.int32)
+    ldd[-1, :] = 6
+    ldd[:, -1] = 2
+    ldd[-1, -1] = 5
+    return ldd
+
+
+class TestUpstreamSumBatchKernel:
+    """The numba batch kernel must be bit-identical (np.array_equal) to the
+    scalar earthkit-hydro oracle, never touch its input and never dispatch to
+    earthkit-hydro's own traversal."""
+
+    @staticmethod
+    def _setup(nrows, ncols, seed):
+        pcraster.setclone(nrows, ncols, 1.0, 0.0, 0.0)
+        ldd = confluent_ldd(nrows, ncols, seed)
+        net = get_earthkit_network(ldd)
+        return net, int(((ldd > 0) & (ldd <= 9)).sum())
+
+    @requires_earthkit
+    @pytest.mark.parametrize('seed', [1, 2, 3])
+    @pytest.mark.parametrize('weighted', [False, True])
+    def test_confluent_network_bit_identical(self, seed, weighted):
+        net, n_nodes = self._setup(23, 31, seed)
+        rng = np.random.default_rng(100 + seed)
+        weights = rng.random(n_nodes) * 1e3 if weighted else None
+        fields = rng.random((7, n_nodes)) * rng.choice([1e-9, 1.0, 1e9], size=(7, 1))
+        per_row = np.stack(
+            [ek_upstream_sum(net, f, node_weights=weights) for f in fields])
+        batched = ek_upstream_sum_batch(net, fields, node_weights=weights)
+        assert batched.dtype == np.float64
+        assert np.array_equal(batched, per_row)
+
+    @requires_earthkit
+    @pytest.mark.parametrize('weighted', [False, True])
+    def test_input_not_mutated(self, weighted):
+        net, n_nodes = self._setup(15, 17, 5)
+        rng = np.random.default_rng(5)
+        fields = rng.random((4, n_nodes))
+        weights = rng.random(n_nodes) if weighted else None
+        fields_before, weights_before = fields.copy(), None if weights is None else weights.copy()
+        out = ek_upstream_sum_batch(net, fields, node_weights=weights)
+        assert np.array_equal(fields, fields_before)
+        if weights is not None:
+            assert np.array_equal(weights, weights_before)
+        assert not np.shares_memory(out, fields)
+
+    @requires_earthkit
+    def test_single_row(self):
+        net, n_nodes = self._setup(12, 9, 9)
+        f = np.random.default_rng(9).random((1, n_nodes))
+        assert np.array_equal(ek_upstream_sum_batch(net, f),
+                              ek_upstream_sum(net, f[0])[None, :])
+
+    @requires_earthkit
+    def test_non_contiguous_input(self):
+        net, n_nodes = self._setup(12, 9, 4)
+        f = np.random.default_rng(4).random((n_nodes, 3)).T   # F-ordered view
+        per_row = np.stack([ek_upstream_sum(net, r) for r in f])
+        assert np.array_equal(ek_upstream_sum_batch(net, f), per_row)
+
+    @requires_earthkit
+    def test_node_axis_length_mismatch_raises(self):
+        net, n_nodes = self._setup(12, 9, 4)
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, np.ones((2, n_nodes - 5)))
+
+    @requires_earthkit
+    def test_batch_does_not_dispatch_to_earthkit(self, monkeypatch):
+        import lisflood.global_modules.earthkit_network as m
+        net, n_nodes = self._setup(10, 10, 6)
+        f = np.random.default_rng(6).random((3, n_nodes))
+        expected = np.stack([ek_upstream_sum(net, r) for r in f])
+
+        def boom(*a, **k):
+            raise AssertionError('batch path must not call earthkit upstream.sum')
+        monkeypatch.setattr(m._ekh.upstream, 'sum', boom)
+        assert np.array_equal(ek_upstream_sum_batch(net, f), expected)
+
+
+class TestPreweightedBuffer:
+    """The pre-weighted buffer path must equal the stack + weight-multiply path
+    exactly."""
+
+    @staticmethod
+    def _setup(nrows, ncols, seed):
+        return TestUpstreamSumBatchKernel._setup(nrows, ncols, seed)
+
+    @requires_earthkit
+    @pytest.mark.parametrize('seed', [1, 2])
+    @pytest.mark.parametrize('dtype', [np.float64, np.float32])
+    def test_buffered_equals_stack_path(self, seed, dtype):
+        net, n_nodes = self._setup(23, 31, seed)
+        rng = np.random.default_rng(200 + seed)
+        weights = rng.random(n_nodes) * 1e3
+        fields = [(rng.random(n_nodes) * 1e3).astype(dtype) for _ in range(5)]
+        old = ek_upstream_sum_batch(
+            net, np.stack([np.asarray(f, dtype=np.float64) for f in fields]),
+            node_weights=weights)
+        buf = np.empty((len(fields), n_nodes), dtype=np.float64)
+        ek_weighted_fill(buf, fields, weights)
+        new = ek_upstream_sum_batch(net, buf, preweighted=True)
+        assert new is buf
+        assert np.array_equal(new, old)
+        # the persistent buffer can be refilled and reused
+        ek_weighted_fill(buf, fields, weights)
+        assert np.array_equal(ek_upstream_sum_batch(net, buf, preweighted=True), old)
+
+    @requires_earthkit
+    def test_preweighted_validation(self):
+        net, n_nodes = self._setup(12, 9, 4)
+        buf = np.ones((2, n_nodes))
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, buf, node_weights=np.ones(n_nodes), preweighted=True)
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, buf.astype(np.float32), preweighted=True)
+        with pytest.raises(ValueError):
+            ek_upstream_sum_batch(net, np.ones((2, n_nodes - 5)), preweighted=True)
+
 class TestZoneMeans:
 
     def test_zone_mean_matches_numpy_oracle(self):
@@ -225,3 +351,55 @@ class TestEkSampleZoneMeans:
             tss.current_step[0] = step
             ek_sample_zone_means(tss, np.array(vals, dtype=np.float64))
         assert tss.written == [3]
+
+
+
+class TestZoneMeanFromZoneCells:
+    """Zone means computed from the values at the zone cells only must equal the
+    full-grid zone means exactly."""
+
+    @pytest.mark.parametrize('dtype', [np.float32, np.float64])
+    @pytest.mark.parametrize('n_codes', [3, 60])
+    def test_matches_zone_mean_at_gauges_on_full_grid(self, dtype, n_codes):
+        rng = np.random.default_rng(7)
+        n = 5000
+        codes = np.zeros(n, dtype=np.int64)
+        cells = rng.choice(n, 300, replace=False)
+        # non-contiguous codes; 99 is never used, 3 may be absent
+        codes[cells] = rng.choice([5, 17, 42], cells.size)
+        field = (rng.standard_normal(n) * 1e3).astype(dtype)
+        field[cells[:5]] = np.nan
+        field[cells[5:8]] = np.inf
+        field[cells[8:10]] = -np.inf
+        field[cells[10:30]] *= -1
+        full = ek_zone_mean_at_gauges(None, field, codes, n_codes)
+        zi = ek_zone_cell_index(codes, n_codes)
+        new = ek_zone_mean_from_zone_cells(field[zi[0]], zi)
+        assert full.shape == new.shape
+        assert np.array_equal(full, new, equal_nan=True)
+
+    def test_no_zone_cells_matches_zone_mean_at_gauges(self):
+        codes = np.zeros(10, dtype=np.int64)
+        field = np.arange(10.0)
+        zi = ek_zone_cell_index(codes, 2)
+        assert np.array_equal(
+            ek_zone_mean_at_gauges(None, field, codes, 2),
+            ek_zone_mean_from_zone_cells(field[zi[0]], zi), equal_nan=True)
+
+
+    def test_sample_zone_means_cells_only_equals_full(self):
+        gauge_map = np.array([[5.0, 5.0], [np.nan, 17.0]])
+        zone_codes, n_codes = compute_gauge_zone_codes(
+            gauge_map, np.zeros(4, dtype=bool), 2)
+        vals = np.array([1.5, 2.5, 9.0, 8.0])
+        out = []
+        for pre in (False, True):
+            tss = TestEkSampleZoneMeans._fake_tss(
+                zone_codes, n_codes, [5, 17], n_rows=1, final_step=99)
+            if pre:
+                zi = ek_zone_cell_index(zone_codes, n_codes)
+                ek_sample_zone_means(tss, vals[zi[0]], cells_only=True)
+            else:
+                ek_sample_zone_means(tss, vals)
+            out.append(list(tss._sampleValues[0]))
+        assert out[0] == out[1] == [2.0, 8.0]

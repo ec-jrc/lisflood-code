@@ -18,10 +18,94 @@ from __future__ import absolute_import, print_function
 from nine import range
 
 import numpy as np
+from numba import njit, vectorize
 
 from ..global_modules.add1 import loadmap
 from ..global_modules.settings import MaskInfo
+from ..global_modules.parallelization import get_model_dtype
 from . import HydroModule
+
+
+@vectorize(['float64(boolean, float64, float64)', 'float32(boolean, float32, float32)'], cache=True)
+def select_float(condition, x, y):
+    """ Element-wise select: x where condition is True, else y (float64 or float32 arrays).
+    Defined as a numba ufunc so the compiler can merge it with the surrounding array
+    expressions into a single parallel loop.
+    """
+    return x if condition else y
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def snow_three_zone_update(Tavg, Precipitation, DeltaTSnow, TempSnow, SnowFactor, TempMelt, SeasSnowMeltCoef,
+               SummerSeason, DtDay, SnowCoverA, SnowCoverB, SnowCoverC):
+    """ One time step of snow accumulation, melt and glacier transport in the 3 elevation zones A, B, C of each pixel.
+
+    Written with whole-array expressions and compiled by numba. The zones are written out one after the
+    other (no loop over the zones, no helper function) so that the compiler can merge the operations into
+    one parallel loop over the pixels. Python float constants are float64, so float32 inputs are promoted
+    to float64 in the intermediate results.
+
+    Zone A: highest zone (temperature Tavg - DeltaTSnow)
+    Zone B: middle zone (temperature at zone B equals Tavg)
+    Zone C: lowest zone (temperature Tavg + DeltaTSnow)
+    Returns the updated SnowCoverA, SnowCoverB, SnowCoverC and the pixel-average Snow, Rain, SnowMelt, SnowCover.
+    """
+    ####### added by Robert Dill, 8/7/23
+    # to avoid unrealistic high snow accumulation, simulate glacier transport into lower zones
+    SnowMax = 2000
+    GlacierMeltCoef = 1 / 100
+    #######
+
+    # ---------- Zone A (highest) ----------
+    TavgA = Tavg + DeltaTSnow * -1
+    # Temperature at center of the zone
+    SnowA = select_float(TavgA < TempSnow, SnowFactor * Precipitation, 0.0)
+    # Precipitation is assumed to be snow if daily average temperature is below TempSnow
+    # Snow is multiplied by correction factor to account for undercatch of
+    # snow precipitation (which is common)
+    RainA = select_float(TavgA >= TempSnow, Precipitation, 0.0)
+    # if it's snowing then no rain
+    SnowMeltA = (TavgA - TempMelt) * SeasSnowMeltCoef * (1 + 0.01 * RainA) * DtDay
+    IceMeltA = Tavg * 7.0 * DtDay * SummerSeason
+    # higher and middle zones: icemelt computed with the pixel temperature Tavg
+    GlacierMeltA = np.maximum(SnowCoverA - SnowMax, 0.0) * GlacierMeltCoef
+    SnowCoverA = SnowCoverA - GlacierMeltA
+    SnowCoverB = SnowCoverB + GlacierMeltA
+    # glacier ice is transported to the zone below and does not melt here (+ 0.0)
+    SnowMeltA = np.maximum(np.minimum(SnowMeltA + IceMeltA + 0.0, SnowCoverA), 0.0)
+    SnowCoverA = SnowCoverA + SnowA - SnowMeltA
+
+    # ---------- Zone B (middle) ----------
+    TavgB = Tavg + DeltaTSnow * 0
+    SnowB = select_float(TavgB < TempSnow, SnowFactor * Precipitation, 0.0)
+    RainB = select_float(TavgB >= TempSnow, Precipitation, 0.0)
+    SnowMeltB = (TavgB - TempMelt) * SeasSnowMeltCoef * (1 + 0.01 * RainB) * DtDay
+    IceMeltB = Tavg * 7.0 * DtDay * SummerSeason
+    GlacierMeltB = np.maximum(SnowCoverB - SnowMax, 0.0) * GlacierMeltCoef
+    SnowCoverB = SnowCoverB - GlacierMeltB
+    SnowCoverC = SnowCoverC + GlacierMeltB
+    SnowMeltB = np.maximum(np.minimum(SnowMeltB + IceMeltB + 0.0, SnowCoverB), 0.0)
+    SnowCoverB = SnowCoverB + SnowB - SnowMeltB
+
+    # ---------- Zone C (lowest) ----------
+    TavgC = Tavg + DeltaTSnow * 1
+    SnowC = select_float(TavgC < TempSnow, SnowFactor * Precipitation, 0.0)
+    RainC = select_float(TavgC >= TempSnow, Precipitation, 0.0)
+    SnowMeltC = (TavgC - TempMelt) * SeasSnowMeltCoef * (1 + 0.01 * RainC) * DtDay
+    IceMeltC = TavgC * 7.0 * DtDay * SummerSeason
+    # lowest zone: icemelt computed with the zone temperature
+    GlacierMeltC = np.maximum(SnowCoverC - SnowMax, 0.0) * GlacierMeltCoef
+    SnowCoverC = SnowCoverC - GlacierMeltC
+    # lowest zone: the glacier ice melts here
+    SnowMeltC = np.maximum(np.minimum(SnowMeltC + IceMeltC + GlacierMeltC, SnowCoverC), 0.0)
+    SnowCoverC = SnowCoverC + SnowC - SnowMeltC
+
+    # ---------- Pixel averages over the 3 zones ----------
+    Snow = (0.0 + SnowA + SnowB + SnowC) / 3
+    Rain = (0.0 + RainA + RainB + RainC) / 3
+    SnowMelt = (0.0 + SnowMeltA + SnowMeltB + SnowMeltC) / 3
+    SnowCover = (0.0 + SnowCoverA + SnowCoverB + SnowCoverC) / 3
+    return SnowCoverA, SnowCoverB, SnowCoverC, Snow, Rain, SnowMelt, SnowCover
 
 
 class snow(HydroModule):
@@ -95,12 +179,6 @@ class snow(HydroModule):
     def dynamic(self):
         """ dynamic part of the snow module
         """
-        maskinfo = MaskInfo.instance()
-        self.var.Snow = maskinfo.in_zero()
-        self.var.Rain = maskinfo.in_zero()
-        self.var.SnowMelt = maskinfo.in_zero()
-        self.var.SnowCover = maskinfo.in_zero()
-
         # Snowmelt
         hemisphere_N = self.var.lat_rad > 0
         snowmelt_coeff = np.sin(np.radians((self.var.CalendarDay - 81) * self.var.SnowDayDegrees))
@@ -148,50 +226,23 @@ class snow(HydroModule):
         #    SummerSeason = 0.0
         ########################################################
 
-        for i in range(3):
-            TavgS = self.var.Tavg + self.var.DeltaTSnow * (i - 1)
-            # Temperature at center of each zone (temperature at zone B equals Tavg)
-            # i=0 -> highest zone
-            # i=2 -> lower zone
-            SnowS = np.where(TavgS < self.var.TempSnow, self.var.SnowFactor * self.var.Precipitation, maskinfo.in_zero())
-            # Precipitation is assumed to be snow if daily average temperature is below TempSnow
-            # Snow is multiplied by correction factor to account for undercatch of
-            # snow precipitation (which is common)
-            RainS = np.where(TavgS >= self.var.TempSnow, self.var.Precipitation, maskinfo.in_zero())
-            # if it's snowing then no rain
-            SnowMeltS = (TavgS - self.var.TempMelt) * SeasSnowMeltCoef * (1 + 0.01 * RainS) * self.var.DtDay
-
-            if i < 2:
-                IceMeltS = self.var.Tavg * 7.0 * self.var.DtDay * SummerSeason
-                # if i = 0 and 1 -> higher and middle zone
-            else:
-                IceMeltS = TavgS * 7.0 * self.var.DtDay * SummerSeason
-
-            ####### added by Robert Dill, 8/7/23
-            # to avoid unrealistic high snow accumulation, simulate glacier transport into lower zones
-            SnowMax = 2000
-            GlacierMeltCoef = 1/100
-            GlacierMeltS = np.maximum(self.var.SnowCoverS[i] - SnowMax, maskinfo.in_zero()) \
-                           * GlacierMeltCoef
-
-            self.var.SnowCoverS[i] = self.var.SnowCoverS[i] - GlacierMeltS
-            if i < 2:
-                self.var.SnowCoverS[i + 1] = self.var.SnowCoverS[i + 1] + GlacierMeltS
-                GlacierMeltS = maskinfo.in_zero()
-            #######
-
-            SnowMeltS = np.maximum(np.minimum(SnowMeltS + IceMeltS + GlacierMeltS, self.var.SnowCoverS[i]), maskinfo.in_zero())
-            self.var.SnowCoverS[i] = self.var.SnowCoverS[i] + SnowS - SnowMeltS
-
-            self.var.Snow += SnowS
-            self.var.Rain += RainS
-            self.var.SnowMelt += SnowMeltS
-            self.var.SnowCover += self.var.SnowCoverS[i]
-
-        self.var.Snow /= 3
-        self.var.Rain /= 3
-        self.var.SnowMelt /= 3
-        self.var.SnowCover /= 3
+        # Snow accumulation, melt and glacier transport in the 3 elevation zones: see snow_three_zone_update()
+        # the compiled function needs arrays: a constant initial snow cover (scalar) is expanded to the mask
+        maskinfo = MaskInfo.instance()
+        SnowCoverA, SnowCoverB, SnowCoverC = [
+            SnowCoverS if isinstance(SnowCoverS, np.ndarray) else SnowCoverS + maskinfo.in_zero()
+            for SnowCoverS in self.var.SnowCoverS]
+        SnowCoverA, SnowCoverB, SnowCoverC, Snow, Rain, SnowMelt, SnowCover = snow_three_zone_update(
+            self.var.Tavg, self.var.Precipitation, self.var.DeltaTSnow, self.var.TempSnow, self.var.SnowFactor,
+            self.var.TempMelt, SeasSnowMeltCoef, SummerSeason, self.var.DtDay,
+            SnowCoverA, SnowCoverB, SnowCoverC)
+        self.var.SnowCoverS = [SnowCoverA, SnowCoverB, SnowCoverC]
+        # pixel averages keep the model precision (no-op for float64)
+        model_dtype = get_model_dtype()
+        self.var.Snow = Snow.astype(model_dtype, copy=False)
+        self.var.Rain = Rain.astype(model_dtype, copy=False)
+        self.var.SnowMelt = SnowMelt.astype(model_dtype, copy=False)
+        self.var.SnowCover = SnowCover.astype(model_dtype, copy=False)
 
         # total precipitation in pixel [mm]
         # cumulate value

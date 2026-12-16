@@ -24,6 +24,7 @@ from lisflood.global_modules.errors import LisfloodError
 from ..global_modules.settings import LisSettings, MaskInfo
 from ..global_modules.add1 import loadmap
 from . import HydroModule
+from . import routing_helper
 
 
 class transmission(HydroModule):
@@ -89,14 +90,11 @@ class transmission(HydroModule):
             #TransOut = np.where(self.var.UpTrans,
             #            (self.var.ChanQAvgDt ** self.var.TransPower2 - self.var.TransSub)
             #            ** self.var.TransPower1, self.var.ChanQAvgDt)
-            TransOut = np.where(self.var.UpTrans,
-                        (self.var.ChanQAvgDt ** (1.0 / self.var.TransPower1) - self.var.TransSub)
-                        ** self.var.TransPower1, self.var.ChanQAvgDt)                                         
+            TransOut = routing_helper.trans_out(self.var.ChanQAvgDt, self.var.UpTrans, self.var.TransSub, self.var.TransPower1)
             # transmission loss (equation: Rao and Maurer 1996, Water Resources
             # Bulletin Vol 32, No.6)
 
-            TransOut = np.where(self.var.TransSub>1e-6,TransOut,self.var.ChanQAvgDt)     
-            self.var.TransLossM3Dt =  np.where((self.var.ChanQAvgDt - TransOut)>0.0, (self.var.ChanQAvgDt - TransOut) * self.var.DtRouting,0.0)
+            self.var.TransLossM3Dt = routing_helper.transmission_loss_volume(self.var.ChanQAvgDt, TransOut, self.var.TransSub, self.var.DtRouting)
             #self.var.TransLossM3Dt = cover((self.var.ChanQAvgDt - TransOut) * self.var.DtRouting, scalar(0.0))
             # Loss is Q - transmission outflow
             
@@ -107,12 +105,8 @@ class transmission(HydroModule):
              self.var.TransLossQ  = maskinfo.in_zero()  # only for reporting
              
             
-            self.var.TransLossWBM3 += self.var.TransLossM3Dt 
-            # for mass balance
-            
-            self.var.TransCum += self.var.TransLossM3Dt
-            
-            self.var.TransLossQ += self.var.TransLossM3Dt /  self.var.DtRouting       # only for reporting        
+            # TransLossWBM3: for mass balance; TransLossQ: only for reporting
+            routing_helper.transmission_loss_accumulate(self.var.TransLossM3Dt, self.var.DtRouting, self.var.TransLossWBM3, self.var.TransCum, self.var.TransLossQ)
             if NoRoutingExecuted == (self.var.NoRoutSteps-1): 
              self.var.TransLossQAvg = self.var.TransLossQ/self.var.NoRoutSteps   # only for reporting
              self.var.TransLossM3 = self.var.TransLossWBM3      # only for reporting 

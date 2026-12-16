@@ -55,8 +55,8 @@ class waterstorage(HydroModule):
         # load water map and separate into maps of lake and reservoir distribution
         if (not(option['InitLisflood'])) and (option['repStorageMaps'] or option['repTWSMaps']):
 
-            # Precompute lake extent masks and areas (static, don't change during simulation)
-            self.var.lake_extent_masks = {}    # dict: lake_id -> pixel indices
+            # Precompute lake extent cell indices and areas (static, don't change during simulation)
+            self.var.lake_extent_cells = {}    # dict: lake_id -> flat pixel indices [int64]
             self.var.lake_extent_areas = {}    # dict: lake_id -> total grid area [m2]
             if option['simulateLakes']:
                 self.var.LakeDistribution = loadmap('LakeExtent')
@@ -70,15 +70,15 @@ class waterstorage(HydroModule):
                 valid_lake_ids = set(self.var.LakeSitesCC.astype(int))  # IDs that have outlets in domain
                 for n in np.unique(lake_extent[~np.isnan(lake_extent)]).astype(int):
                     if n != 0 and n in valid_lake_ids:
-                        mask = np.nonzero(lake_extent == n)
-                        self.var.lake_extent_masks[n] = mask
-                        self.var.lake_extent_areas[n] = np.nansum(self.var.PixelArea[mask])
+                        cells = np.nonzero(lake_extent == n)[0]
+                        self.var.lake_extent_cells[n] = cells
+                        self.var.lake_extent_areas[n] = np.nansum(self.var.PixelArea[cells])
                     elif n != 0:
                         warnings.warn(LisfloodWarning(
                             f'Lake ID {n} found in LakeExtent map but has no outlet in the domain. Skipping.'))
 
-            # Precompute reservoir extent masks and areas (static)
-            self.var.reservoir_extent_masks = {}
+            # Precompute reservoir extent cell indices and areas (static)
+            self.var.reservoir_extent_cells = {}
             self.var.reservoir_extent_areas = {}
             if option['simulateReservoirs']:
                 self.var.ReservoirDistribution = loadmap('ReservoirExtent')
@@ -92,12 +92,33 @@ class waterstorage(HydroModule):
                 valid_res_ids = set(self.var.ReservoirSitesCC.astype(int))
                 for n in np.unique(reservoir_extent[~np.isnan(reservoir_extent)]).astype(int):
                     if n != 0 and n in valid_res_ids:
-                        mask = np.nonzero(reservoir_extent == n)
-                        self.var.reservoir_extent_masks[n] = mask
-                        self.var.reservoir_extent_areas[n] = np.nansum(self.var.PixelArea[mask])
+                        cells = np.nonzero(reservoir_extent == n)[0]
+                        self.var.reservoir_extent_cells[n] = cells
+                        self.var.reservoir_extent_areas[n] = np.nansum(self.var.PixelArea[cells])
                     elif n != 0:
                         warnings.warn(LisfloodWarning(
                             f'Reservoir ID {n} found in ReservoirExtent map but has no outlet in the domain. Skipping.'))
+
+            # Precompute the cell index of each lake/reservoir outlet cell in
+            # its sites map. In dynamic(), the per-site selection
+            # `sites_map == n` is replaced by this precomputed index array:
+            # np.nonzero(sites_map)[0][site_ids == n] is mathematically
+            # identical to np.nonzero(sites_map == n)[0] for every n, so the
+            # dynamic gather/scatter operand order (and therefore the float
+            # bits) is unchanged; only the per-step full-grid equality scan
+            # (O(grid) per site) is removed. Site ids are static: both maps
+            # are frozen in reservoir.initial()/lakes.initial(), which run
+            # before this module's initial().
+            if option['simulateLakes']:
+                lake_site_positions = np.nonzero(self.var.LakeSitesC2)[0]
+                lake_site_ids = self.var.LakeSitesC2[lake_site_positions]
+                self.var.lake_site_cell = {n: lake_site_positions[lake_site_ids == n]
+                                           for n in self.var.lake_extent_cells}
+            if option['simulateReservoirs']:
+                reservoir_site_positions = np.nonzero(self.var.ReservoirSitesC)[0]
+                reservoir_site_ids = self.var.ReservoirSitesC[reservoir_site_positions]
+                self.var.reservoir_site_cell = {n: reservoir_site_positions[reservoir_site_ids == n]
+                                                for n in self.var.reservoir_extent_cells}
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
@@ -138,12 +159,24 @@ class waterstorage(HydroModule):
                 np.put(LakeArea, self.var.LakeIndex, self.var.LakeAreaCC)
                 tws_lakeM3 = self.var.LakeLevel * LakeArea
 
-                # [m3] -> [m] distribute lake/river/oflow over lake areas
-                for n, lake_mask in self.var.lake_extent_masks.items():
+                # [m3] -> [m] distribute lake/river/oflow over lake areas.
+                # lake_extent_cells[n] holds the static flat cell indices of
+                # lake n (precomputed in initial()); gathering/scattering
+                # through a sorted index array is bitwise identical to the
+                # former boolean-mask selection because np.nonzero(...)[0]
+                # returns the same indices in the same (ascending) order.
+                # lake_site_cell[n] is the static per-site cell index of
+                # LakeSitesC2, matching the former per-step selection
+                # LakeSitesC2 == n exactly for every n (0 or >1 matches keep
+                # the old empty-slice / multi-slice IndexError semantics,
+                # unchanged). Together these remove all per-step full-grid
+                # scans without changing any arithmetic or its ordering
+                # (bit-identical results).
+                for n, lake_cells in self.var.lake_extent_cells.items():
                     grid_area_lake = self.var.lake_extent_areas[n]
-                    tws_lakeM[lake_mask] = tws_lakeM3[self.var.LakeSitesC2==n] / grid_area_lake
-                    tws_riverM[lake_mask] = np.nansum(tws_riverM3[lake_mask]) / grid_area_lake
-                    tws_oflowM[lake_mask] = np.nansum(tws_oflowM3[lake_mask]) / grid_area_lake
+                    tws_lakeM[lake_cells] = tws_lakeM3[self.var.lake_site_cell[n]] / grid_area_lake
+                    tws_riverM[lake_cells] = np.nansum(tws_riverM3[lake_cells]) / grid_area_lake
+                    tws_oflowM[lake_cells] = np.nansum(tws_oflowM3[lake_cells]) / grid_area_lake
             
             # reservoir water storage [m3]
             tws_reservoirM3 = np.zeros(tws_riverM3.shape, dtype=np.float32)
@@ -155,12 +188,21 @@ class waterstorage(HydroModule):
                 np.put(TotalReservoirStorage, self.var.ReservoirIndex, self.var.TotalReservoirStorageM3CC)
                 tws_reservoirM3 = self.var.ReservoirFill * TotalReservoirStorage
 
-                # [m3] -> [m] distribute reservoir/river/oflow over reservoir areas
-                for n, reservoir_mask in self.var.reservoir_extent_masks.items():
+                # [m3] -> [m] distribute reservoir/river/oflow over reservoir
+                # areas. reservoir_extent_cells[n] holds the static flat cell
+                # indices of reservoir n and reservoir_site_cell[n] the static
+                # per-site cell index of ReservoirSitesC (both precomputed in
+                # initial()); as for the lakes, index-array selection matches
+                # the former boolean-mask / per-step equality selections
+                # exactly for every n (empty-slice / multi-slice IndexError
+                # semantics unchanged). This removes all per-step full-grid
+                # scans without changing any arithmetic or its ordering
+                # (bit-identical results).
+                for n, reservoir_cells in self.var.reservoir_extent_cells.items():
                     grid_area_reservoir = self.var.reservoir_extent_areas[n]
-                    tws_reservoirM[reservoir_mask] = tws_reservoirM3[self.var.ReservoirSitesC==n] / grid_area_reservoir
-                    tws_riverM[reservoir_mask] = np.nansum(tws_riverM3[reservoir_mask]) / grid_area_reservoir
-                    tws_oflowM[reservoir_mask] = np.nansum(tws_oflowM3[reservoir_mask]) / grid_area_reservoir
+                    tws_reservoirM[reservoir_cells] = tws_reservoirM3[self.var.reservoir_site_cell[n]] / grid_area_reservoir
+                    tws_riverM[reservoir_cells] = np.nansum(tws_riverM3[reservoir_cells]) / grid_area_reservoir
+                    tws_oflowM[reservoir_cells] = np.nansum(tws_oflowM3[reservoir_cells]) / grid_area_reservoir
          
             # soil water storage [mm] -> [m]
             tws_soil1M  = ((self.var.Theta1a[0] * self.var.SoilDepth1a[0]) * self.var.OtherFraction     +
