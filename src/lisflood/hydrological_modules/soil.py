@@ -33,6 +33,77 @@ from collections import OrderedDict
 #from global_modules.add1 import *
 
 from scipy.optimize import least_squares 
+from numba import njit, prange
+from .numba_helpers import select_float, with_numpy_where, are_float64_arrays
+
+
+# Compiled expressions
+
+# The kernels add the rows of a (rows, pixel) array one after the other (first to last row), the order in which
+# numpy adds a few rows; they are used for up to this number of rows
+_MAX_SEQUENTIAL_ROWS = 7
+
+
+def _total_soil_moisture_expr(W1a, W1b, W2):
+    return W1a + W1b + W2
+
+
+def _soil_moisture_fraction_expr(SoilFraction, TotalSoilMoisture, SoilDepthTotal):
+    return SoilFraction * TotalSoilMoisture / SoilDepthTotal
+
+
+def _pixel_soil_moisture_expr(ThetaSum, SoilFractionSum):
+    return select_float(SoilFractionSum > 0, ThetaSum / SoilFractionSum, 0.0)
+
+
+_total_soil_moisture_cell = njit(fastmath=False, cache=True)(_total_soil_moisture_expr)
+_soil_moisture_fraction_cell = njit(fastmath=False, cache=True, error_model='numpy')(_soil_moisture_fraction_expr)
+_pixel_soil_moisture_cell = njit(fastmath=False, cache=True, error_model='numpy')(_pixel_soil_moisture_expr)
+_pixel_soil_moisture_numpy = with_numpy_where(_pixel_soil_moisture_expr)
+
+
+@njit(parallel=True, fastmath=False, cache=True, error_model='numpy')
+def _soil_moisture_theta_kernel(SoilFraction, W1a, W1b, W2, SoilDepthTotal, iveg, iveg_pres, ilanduse, Theta):
+    num_pixs = SoilFraction.shape[1]
+    ThetaAll = np.empty(num_pixs)
+    for pix in prange(num_pixs):
+        for k in range(iveg.size):
+            TotalSoilMoisture = _total_soil_moisture_cell(W1a[iveg[k], pix], W1b[iveg[k], pix], W2[iveg[k], pix])
+            Theta[iveg[k], pix] = _soil_moisture_fraction_cell(SoilFraction[iveg_pres[k], pix], TotalSoilMoisture,
+                                                               SoilDepthTotal[ilanduse[k], pix])
+        SoilFractionSum = SoilFraction[0, pix]
+        for v in range(1, SoilFraction.shape[0]):
+            SoilFractionSum = SoilFractionSum + SoilFraction[v, pix]
+        ThetaSum = Theta[0, pix]
+        for v in range(1, Theta.shape[0]):
+            ThetaSum = ThetaSum + Theta[v, pix]
+        ThetaAll[pix] = _pixel_soil_moisture_cell(ThetaSum, SoilFractionSum)
+    return ThetaAll
+
+
+def soil_moisture_theta(SoilFraction, W1a, W1b, W2, SoilDepthTotal, vegetation_indexes, Theta):
+    """ Soil moisture [-] of each vegetation fraction, Theta (updated in place): soil fraction times the soil
+    moisture in the three soil layers [mm] over the total soil depth [mm]; and the pixel average of it, ThetaAll
+    (sum over the vegetation fractions over the sum of the soil fractions, 0 where there is no soil). The
+    vegetation_indexes are (iveg_list, iveg_list_pres, ilanduse) of each land use: the rows of its vegetation
+    fractions in W1a/W1b/W2/Theta and in SoilFraction (prescribed vegetation), and the row of the land use in
+    SoilDepthTotal. SoilFraction and Theta have the dimensions (vegetation, pixel). Returns ThetaAll. """
+    if (are_float64_arrays(SoilFraction, W1a, W1b, W2, SoilDepthTotal, Theta)
+            and SoilFraction.ndim == 2 and Theta.ndim == 2 and SoilFraction.shape[0] <= _MAX_SEQUENTIAL_ROWS
+            and Theta.shape[0] <= _MAX_SEQUENTIAL_ROWS):
+        iveg = np.array([i for veg_list, _, _ in vegetation_indexes for i in veg_list], dtype=np.int64)
+        iveg_pres = np.array([i for _, pres_list, _ in vegetation_indexes for i in pres_list], dtype=np.int64)
+        ilanduse = np.array([lu for veg_list, _, lu in vegetation_indexes for _ in veg_list], dtype=np.int64)
+        if iveg.size > 0:
+            return _soil_moisture_theta_kernel(SoilFraction, W1a, W1b, W2, SoilDepthTotal, iveg, iveg_pres, ilanduse,
+                                               Theta)
+    tot_sm = _total_soil_moisture_expr(W1a, W1b, W2)
+    for iveg_list, iveg_list_pres, ilanduse in vegetation_indexes:
+        Theta[iveg_list] = _soil_moisture_fraction_expr(SoilFraction[iveg_list_pres], tot_sm[iveg_list],
+                                                        SoilDepthTotal[ilanduse])
+    ax_veg = SoilFraction.dims.index("vegetation")
+    return _pixel_soil_moisture_numpy(np.sum(Theta, ax_veg), np.sum(SoilFraction, ax_veg))
+
 
 def function_estimate(satdegrthetastart,*data):       
         SeepTopToSubBAv, KSat2,GenuInvM2, GenuM2 = data
@@ -618,13 +689,11 @@ class soil(HydroModule):
         self.var.InfiltrationPixel = self.var.deffraction(self.var.Infiltration)
         # Pixel-average infiltration in [mm] per timestep
         # (no infiltration in direct runoff fraction)
-        tot_sm = self.var.W1a + self.var.W1b + self.var.W2
-        for landuse, veg_list in self.var.LANDUSE_VEGETATION.items():
-            iveg_list,iveg_list_pres,ilanduse = self.var.get_indexes_from_landuse_and_veg_list_GLOBAL(landuse, veg_list)
-            self.var.Theta[iveg_list] = self.var.SoilFraction[iveg_list_pres] * tot_sm[iveg_list] / self.var.SoilDepthTotal[ilanduse]
-        ax_veg=self.var.SoilFraction.dims.index("vegetation")
-        soil_fract_sum = np.sum(self.var.SoilFraction,ax_veg)
-        self.var.ThetaAll = np.where(soil_fract_sum > 0, np.sum(self.var.Theta,ax_veg) / soil_fract_sum, 0)
+        vegetation_indexes = [self.var.get_indexes_from_landuse_and_veg_list_GLOBAL(landuse, veg_list)
+                              for landuse, veg_list in self.var.LANDUSE_VEGETATION.items()]
+        # NB: the helper updates self.var.Theta in place; only ThetaAll is returned
+        self.var.ThetaAll = soil_moisture_theta(self.var.SoilFraction, self.var.W1a, self.var.W1b, self.var.W2,
+                                                self.var.SoilDepthTotal, vegetation_indexes, self.var.Theta)
 
         self.var.SeepTopToSubPixelA = self.var.deffraction(self.var.SeepTopToSubA)
         self.var.SeepTopToSubPixelB = self.var.deffraction(self.var.SeepTopToSubB)

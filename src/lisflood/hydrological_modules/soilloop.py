@@ -494,6 +494,67 @@ def pressureHead(SatTerm, GenuInvAlpha, GenuInvM, GenuInvN, HeadMax):
 
 from ..global_modules.settings import LisSettings, MaskInfo, EPICSettings
 from . import HydroModule
+from .numba_helpers import select_float, with_numpy_where, are_float64
+
+
+# Compiled expressions
+
+def _canopy_potential_rates_expr(LAITerm, EWRef, ETRef, CropCoef):
+    one_minus_LAITerm = 1. - LAITerm
+    TaInterceptionMax = EWRef * one_minus_LAITerm
+    TranspirMax = CropCoef * ETRef * one_minus_LAITerm
+    return TaInterceptionMax, TranspirMax
+
+
+_canopy_potential_rates_cell = njit(fastmath=False, cache=True)(_canopy_potential_rates_expr)
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _canopy_potential_rates_kernel(LAITerm, EWRef, ETRef, CropCoef, index_landuse):
+    num_vegs, num_pixs = LAITerm.shape
+    TaInterceptionMax = np.empty((num_vegs, num_pixs))
+    TranspirMax = np.empty((num_vegs, num_pixs))
+    for pix in prange(num_pixs):
+        for veg in range(num_vegs):
+            TaInterceptionMax[veg, pix], TranspirMax[veg, pix] = _canopy_potential_rates_cell(
+                LAITerm[veg, pix], EWRef[pix], ETRef[pix], CropCoef[index_landuse[veg], pix])
+    return TaInterceptionMax, TranspirMax
+
+
+def canopy_potential_rates(LAITerm, EWRef, ETRef, CropCoef, index_landuse):
+    """ Maximum evaporation rate of intercepted water TaInterceptionMax (at the rate of an open water surface, EWRef)
+    and maximum transpiration rate TranspirMax (crop coefficient CropCoef of the land use of each vegetation fraction
+    times ETRef) in [mm] per time step, for each vegetation fraction with the shaded fraction (1 - LAITerm) of the
+    canopy. LAITerm and the results have the dimensions (vegetation, pixel); EWRef and ETRef are pixel maps;
+    CropCoef (land use, pixel) is indexed by the land use of each vegetation fraction (index_landuse). """
+    if (are_float64(LAITerm, EWRef, ETRef, CropCoef) and isinstance(LAITerm, np.ndarray) and LAITerm.ndim == 2
+            and isinstance(EWRef, np.ndarray) and isinstance(ETRef, np.ndarray)
+            and isinstance(CropCoef, np.ndarray) and CropCoef.ndim == 2):
+        return _canopy_potential_rates_kernel(LAITerm, EWRef, ETRef, CropCoef, np.asarray(index_landuse))
+    return _canopy_potential_rates_expr(LAITerm, EWRef[None], ETRef[None], CropCoef[index_landuse])
+
+
+def _soil_water_depletion_fraction_expr(ETRef, InvDtDay, CropGroupNumber):
+    ETRefTerm = np.minimum(0.1 * ETRef * InvDtDay, 1.0)
+    swdf = 1 / (0.76 + 1.5 * ETRefTerm) - 0.10 * (5 - CropGroupNumber)
+    swdf = select_float(CropGroupNumber <= 2.5,
+                        swdf + (ETRefTerm - 0.6) / (CropGroupNumber * (CropGroupNumber + 3)), swdf)
+    return np.maximum(np.minimum(swdf, 1.0), 0.0)
+
+
+_soil_water_depletion_fraction_kernel = njit(parallel=True, fastmath=False, cache=True)(_soil_water_depletion_fraction_expr)
+_soil_water_depletion_fraction_numpy = with_numpy_where(_soil_water_depletion_fraction_expr)
+
+
+def soil_water_depletion_fraction(ETRef, InvDtDay, CropGroupNumber):
+    """ Soil water depletion fraction p (easily available soil water, between 0 and 1) from the crop group number
+    and the reference evapotranspiration ETRef [mm per time step] (Van Diepen et al., 1988: WOFOST 6.0, p.87).
+    ETRef is limited to 10 mm/day, so p ranges from 0.15 to 0.45 for the crop group numbers 1-5; the correction
+    for the crop groups 1 and 2 is included. """
+    if (are_float64(ETRef, InvDtDay, CropGroupNumber) and isinstance(ETRef, np.ndarray)
+            and isinstance(CropGroupNumber, np.ndarray)):
+        return _soil_water_depletion_fraction_kernel(ETRef, InvDtDay, CropGroupNumber)
+    return _soil_water_depletion_fraction_numpy(ETRef, InvDtDay, CropGroupNumber)
 
 
 class soilloop(HydroModule):
@@ -589,8 +650,9 @@ class soilloop(HydroModule):
         # ***********************************************************************************************************************
         # ***** POTENTIAL INTERCEPTION EVAPORATION ******************************************************************************
         # ***********************************************************************************************************************
-        one_minus_LAITerm = 1. - self.var.LAITerm.sel(vegetation=self.var.prescribed_vegetation).values
-        TaInterceptionMax = self.var.EWRef[None] * one_minus_LAITerm
+        TaInterceptionMax, TranspirMax = canopy_potential_rates(
+            self.var.LAITerm.sel(vegetation=self.var.prescribed_vegetation).values,
+            self.var.EWRef, self.var.ETRef, self.var.CropCoef, self.index_landuse_prescr)
         ## SG if self.settings.option.get('cropsEPIC'):
         if option['cropsEPIC']:
             TaInterceptionMax = np.vstack((TaInterceptionMax, self.var.crop_module.potential_interception_evaporation.values))
@@ -601,13 +663,14 @@ class soilloop(HydroModule):
         # ************************************************************
         # ***** INTERCEPTION *****************************************
         # ************************************************************
+        # NB: the helper updates Interception, TaInterception, LeafDrainage and CumInterception (.values arrays) in place
         interception_water_balance(self.var.Interception.values, self.var.TaInterception.values, self.var.LeafDrainage.values,
                                    self.var.CumInterception.values, self.var.LAI.values, self.var.Rain, TaInterceptionMax, self.var.LeafDrainageK)
 
         # ***********************************************************************************************************************
         # ***** POTENTIAL PLANT TRANSPIRATION ***********************************************************************************
         # ***********************************************************************************************************************
-        TranspirMax = self.var.CropCoef[self.index_landuse_prescr] * self.var.ETRef[None] * one_minus_LAITerm
+        # TranspirMax of the prescribed fractions is computed together with TaInterceptionMax (canopy_potential_rates)
         if option['cropsEPIC']:
             TranspirMax = np.vstack((TranspirMax, self.var.crop_module.potential_crop_ET.values))
         # maximum transpiration rate ([mm] per timestep)
@@ -629,11 +692,8 @@ class soilloop(HydroModule):
             # to avoid a strange behaviour of the p-formula's, ETRef is set to a maximum of
             # 10 mm/day. Thus, p will range from 0.15 to 0.45 at ETRef eq 10 and
             # CropGroupNumber 1-5
-            swdf = 1 / (0.76 + 1.5 * np.minimum(0.1 * self.var.ETRef * self.var.InvDtDay, 1.0)) - 0.10 * (5 - self.var.CropGroupNumber.values[ilanduse])
-            swdf = np.where(self.var.CropGroupNumber.values[ilanduse] <= 2.5, swdf + (np.minimum(0.1 * self.var.ETRef * self.var.InvDtDay, 1.0) - 0.6) / (
-                self.var.CropGroupNumber.values[ilanduse] * (self.var.CropGroupNumber.values[ilanduse] + 3)), swdf)
+            swdf = soil_water_depletion_fraction(self.var.ETRef, self.var.InvDtDay, self.var.CropGroupNumber.values[ilanduse])
             # correction for crop groups 1 and 2 (Van Diepen et al, 1988)
-            swdf = np.maximum(np.minimum(swdf, 1.0), 0)
             # p is between 0 and 1
 
             if option['wateruse'] and landuse == "Irrigated":

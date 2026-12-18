@@ -24,6 +24,64 @@ from ..global_modules.add1 import loadmap
 from ..global_modules.settings import LisSettings, MaskInfo
 from ..global_modules.errors import LisfloodWarning
 from . import HydroModule
+from numba import njit
+from .numba_helpers import are_float64_arrays
+
+
+# Compiled expressions
+
+def _is_float_array(a):
+    return isinstance(a, np.ndarray) and a.dtype in (np.float32, np.float64)
+
+
+def _water_storage_maps_expr(Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2, SoilDepth2, UZ, LZ, CumInterception,
+                             CumInterSealed, SnowCover, OtherFraction, ForestFraction, IrrigationFraction,
+                             DirectRunoffFraction, tws_riverM, tws_oflowM, tws_lakeM, tws_reservoirM):
+    tws_soil1M = ((Theta1a[0] * SoilDepth1a[0]) * OtherFraction +
+                  (Theta1a[1] * SoilDepth1a[1]) * ForestFraction +
+                  (Theta1a[2] * SoilDepth1a[2]) * IrrigationFraction) / 1000
+    tws_soil2M = ((Theta1b[0] * SoilDepth1b[0]) * OtherFraction +
+                  (Theta1b[1] * SoilDepth1b[1]) * ForestFraction +
+                  (Theta1b[2] * SoilDepth1b[2]) * IrrigationFraction) / 1000
+    tws_soil3M = ((Theta2[0] * SoilDepth2[0]) * OtherFraction +
+                  (Theta2[1] * SoilDepth2[1]) * ForestFraction +
+                  (Theta2[2] * SoilDepth2[2]) * IrrigationFraction) / 1000
+    tws_soilM = tws_soil1M + tws_soil2M + tws_soil3M
+    tws_groundwaterM = (UZ[0] * OtherFraction + UZ[1] * ForestFraction + UZ[2] * IrrigationFraction + LZ) / 1000
+    tws_snowM = SnowCover / 1000
+    tws_cumM = (CumInterception[0] * OtherFraction + CumInterception[1] * ForestFraction +
+                CumInterception[2] * IrrigationFraction + CumInterSealed * DirectRunoffFraction) / 1000
+    riverstor = tws_riverM + tws_oflowM
+    lakestor = tws_lakeM + tws_reservoirM
+    twsstor = (tws_riverM + tws_oflowM + tws_lakeM + tws_reservoirM + tws_soilM + tws_groundwaterM + tws_snowM
+               + tws_cumM)
+    return riverstor, lakestor, tws_soilM, tws_groundwaterM, tws_snowM, tws_cumM, twsstor
+
+
+_water_storage_maps_kernel = njit(parallel=True, fastmath=False, cache=True)(_water_storage_maps_expr)
+
+
+def water_storage_maps(Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2, SoilDepth2, UZ, LZ, CumInterception,
+                       CumInterSealed, SnowCover, OtherFraction, ForestFraction, IrrigationFraction,
+                       DirectRunoffFraction, tws_riverM, tws_oflowM, tws_lakeM, tws_reservoirM):
+    """ Water storage maps [m] of the model compartments: river plus overland flow, lakes plus reservoirs, soil
+    (3 soil layers, weighted by the Other, Forest and Irrigation fractions of the three land uses (first axis of
+    the 3-row arrays); mm -> m), groundwater (upper zone, lower zone), snow, cumulative interception (vegetation and
+    sealed soil) and their total. Returns riverstor, lakestor, soilstor, gwstor, snowstor, cumstor, twsstor. """
+    if (are_float64_arrays(Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2, SoilDepth2, UZ, LZ, CumInterception,
+                           CumInterSealed, SnowCover, OtherFraction, ForestFraction, IrrigationFraction,
+                           DirectRunoffFraction, tws_riverM, tws_oflowM)
+            and _is_float_array(tws_lakeM) and _is_float_array(tws_reservoirM)
+            and all(a.ndim == 2 and a.shape[0] == 3 for a in (Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2,
+                                                               SoilDepth2, UZ, CumInterception))):
+        return _water_storage_maps_kernel(Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2, SoilDepth2, UZ, LZ,
+                                          CumInterception, CumInterSealed, SnowCover, OtherFraction, ForestFraction,
+                                          IrrigationFraction, DirectRunoffFraction, tws_riverM, tws_oflowM, tws_lakeM,
+                                          tws_reservoirM)
+    return _water_storage_maps_expr(Theta1a, SoilDepth1a, Theta1b, SoilDepth1b, Theta2, SoilDepth2, UZ, LZ,
+                                    CumInterception, CumInterSealed, SnowCover, OtherFraction, ForestFraction,
+                                    IrrigationFraction, DirectRunoffFraction, tws_riverM, tws_oflowM, tws_lakeM,
+                                    tws_reservoirM)
 
 
 class waterstorage(HydroModule):
@@ -204,46 +262,12 @@ class waterstorage(HydroModule):
                     tws_riverM[reservoir_cells] = np.nansum(tws_riverM3[reservoir_cells]) / grid_area_reservoir
                     tws_oflowM[reservoir_cells] = np.nansum(tws_oflowM3[reservoir_cells]) / grid_area_reservoir
          
-            # soil water storage [mm] -> [m]
-            tws_soil1M  = ((self.var.Theta1a[0] * self.var.SoilDepth1a[0]) * self.var.OtherFraction     +
-                          (self.var.Theta1a[1] * self.var.SoilDepth1a[1]) * self.var.ForestFraction    +
-                          (self.var.Theta1a[2] * self.var.SoilDepth1a[2]) * self.var.IrrigationFraction
-                         ) / 1000
-
-            tws_soil2M  = ((self.var.Theta1b[0] * self.var.SoilDepth1b[0]) * self.var.OtherFraction     +
-                         (self.var.Theta1b[1] * self.var.SoilDepth1b[1]) * self.var.ForestFraction    +
-                         (self.var.Theta1b[2] * self.var.SoilDepth1b[2]) * self.var.IrrigationFraction
-                        ) / 1000
-
-            tws_soil3M  = ((self.var.Theta2[0] * self.var.SoilDepth2[0]) * self.var.OtherFraction     +
-                          (self.var.Theta2[1] * self.var.SoilDepth2[1]) * self.var.ForestFraction    +
-                          (self.var.Theta2[2] * self.var.SoilDepth2[2]) * self.var.IrrigationFraction
-                        ) / 1000
-
-            tws_soilM = tws_soil1M + tws_soil2M + tws_soil3M
-                                  
-            # groundwater storage [mm] -> [m], (uz,uzf,uzi,lz,fracforest,fracirrigated,fracother)
-            tws_groundwaterM = ( self.var.UZ[0] * self.var.OtherFraction      + 
-                                 self.var.UZ[1] * self.var.ForestFraction     +
-                                 self.var.UZ[2] * self.var.IrrigationFraction +
-                                 self.var.LZ  
-                               ) / 1000
-                               
-            # snow storage [m]
-            tws_snowM = self.var.SnowCover / 1000
-            
-            # cumulative interception storage [mm] and cumulative depression storage [mm] -> [m]
-            tws_cumM = ( self.var.CumInterception[0] * self.var.OtherFraction       +
-                         self.var.CumInterception[1] * self.var.ForestFraction      +
-                         self.var.CumInterception[2] * self.var.IrrigationFraction  +
-                         self.var.CumInterSealed  * self.var.DirectRunoffFraction
-                       ) / 1000
-
+            # soil water storage [mm] -> [m], groundwater storage [mm] -> [m], (uz,uzf,uzi,lz,fracforest,fracirrigated,fracother),
+            # snow storage [m], cumulative interception storage [mm] and cumulative depression storage [mm] -> [m],
             # total water storage maps
-            self.var.riverstor     = tws_riverM + tws_oflowM
-            self.var.lakestor      = tws_lakeM + tws_reservoirM
-            self.var.soilstor      = tws_soilM
-            self.var.gwstor        = tws_groundwaterM
-            self.var.snowstor      = tws_snowM
-            self.var.cumstor       = tws_cumM
-            self.var.twsstor       = tws_riverM + tws_oflowM + tws_lakeM + tws_reservoirM + tws_soilM + tws_groundwaterM + tws_snowM + tws_cumM
+            (self.var.riverstor, self.var.lakestor, self.var.soilstor, self.var.gwstor, self.var.snowstor,
+             self.var.cumstor, self.var.twsstor) = water_storage_maps(
+                self.var.Theta1a, self.var.SoilDepth1a, self.var.Theta1b, self.var.SoilDepth1b, self.var.Theta2,
+                self.var.SoilDepth2, self.var.UZ, self.var.LZ, self.var.CumInterception, self.var.CumInterSealed,
+                self.var.SnowCover, self.var.OtherFraction, self.var.ForestFraction, self.var.IrrigationFraction,
+                self.var.DirectRunoffFraction, tws_riverM, tws_oflowM, tws_lakeM, tws_reservoirM)
