@@ -506,7 +506,7 @@ def _irrigation_application_expr(abstraction_SwGw_actual_irrigation_M3, irrigati
     IrrigationWaterDemand = irrigation_for_prescribed * M3toMM
     IrrigationWaterDemand = select_float(SoilFraction > 0, IrrigationWaterDemand / SoilFraction, 0.0)
     Wold = W1.copy()
-    IrrigationDemandW1b = np.maximum(IrrigationWaterDemand - (WFilla - W1a), 0.0)
+    IrrigationDemandW1b = np.maximum(IrrigationWaterDemand - np.maximum(WFilla - W1a, 0.0), 0.0)
     # the soil moisture is stored in the arrays (of the model data type) before the change of storage is computed
     W1a[:] = select_float(W1a >= WFilla, W1a, np.minimum(WFilla, W1a + IrrigationWaterDemand))
     W1b[:] = select_float(W1b >= WFillb, W1b, np.minimum(WFillb, W1b + IrrigationDemandW1b))
