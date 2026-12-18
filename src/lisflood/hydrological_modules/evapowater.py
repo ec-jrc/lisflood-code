@@ -23,6 +23,32 @@ import numpy as np
 from ..global_modules.add1 import loadmap, compressArray, decompress, generateName, loadLAI
 from ..global_modules.settings import MaskInfo, LisSettings
 from . import HydroModule
+from numba import njit
+from .numba_helpers import are_float64_arrays
+
+
+# Compiled expressions
+
+def _open_water_evaporation_iteration_expr(UpstreamEva, ChanMIter, ChanLeft, EvaAddM3):
+    ChanHelp = np.maximum(ChanMIter - UpstreamEva, ChanLeft)
+    # new amount is amount - evaporation use till a limit
+    EvaIter = np.maximum(UpstreamEva - (ChanMIter - ChanHelp), 0.0)
+    # new evaporation is evaporation - water is used from channel network
+    EvaAddM3 += UpstreamEva - EvaIter
+    return ChanHelp, EvaIter
+
+
+_open_water_evaporation_iteration_kernel = njit(parallel=True, fastmath=False, cache=True)(_open_water_evaporation_iteration_expr)
+
+
+def open_water_evaporation_iteration(UpstreamEva, ChanMIter, ChanLeft, EvaAddM3):
+    """ One iteration of the evaporation from the channel network [m3 per time step]: the channel storage ChanMIter
+    is reduced by UpstreamEva, but not below ChanLeft; the evaporation that could not be taken from the cell
+    (EvaIter) is moved downstream by the caller. EvaAddM3 (the evaporation actually taken) is updated in place.
+    Returns the new channel storage and EvaIter. """
+    if are_float64_arrays(UpstreamEva, ChanMIter, ChanLeft, EvaAddM3):
+        return _open_water_evaporation_iteration_kernel(UpstreamEva, ChanMIter, ChanLeft, EvaAddM3)
+    return _open_water_evaporation_iteration_expr(UpstreamEva, ChanMIter, ChanLeft, EvaAddM3)
 
 
 class evapowater(HydroModule):
@@ -154,12 +180,10 @@ class evapowater(HydroModule):
             # real water consumption is set to 0
 
             for NoEvaExe in range(self.var.maxNoEva):
-                ChanHelp = np.maximum(ChanMIter - UpstreamEva, ChanLeft)
-                EvaIter = np.maximum(UpstreamEva - (ChanMIter - ChanHelp), 0)
+                # NB: the helper updates self.var.EvaAddM3 in place
+                ChanMIter, EvaIter = open_water_evaporation_iteration(UpstreamEva, ChanMIter, ChanLeft, self.var.EvaAddM3)
                 # new amount is amout - evaporation use till a limit
                 # new evaporation is evaporation - water is used from channel network
-                ChanMIter = ChanHelp.copy()
-                self.var.EvaAddM3 += UpstreamEva - EvaIter
                 # evaporation is added up; the sum is the same as sum of original water use
                 # UpstreamEva = upstream(self.var.LddEva,EvaIter)
                 UpstreamEva = np.bincount(self.var.downEva, weights=EvaIter)[:-1]

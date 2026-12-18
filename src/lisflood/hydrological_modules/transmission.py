@@ -106,6 +106,7 @@ class transmission(HydroModule):
              
             
             # TransLossWBM3: for mass balance; TransLossQ: only for reporting
+            # NB: the helper updates TransLossWBM3, TransCum and TransLossQ in place; returns nothing
             routing_helper.transmission_loss_accumulate(self.var.TransLossM3Dt, self.var.DtRouting, self.var.TransLossWBM3, self.var.TransCum, self.var.TransLossQ)
             if NoRoutingExecuted == (self.var.NoRoutSteps-1): 
              self.var.TransLossQAvg = self.var.TransLossQ/self.var.NoRoutSteps   # only for reporting

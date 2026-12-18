@@ -22,6 +22,153 @@ from ..global_modules.add1 import loadmap, makenumpy, compressArray
 from ..global_modules.settings import MaskInfo, LisSettings
 from .kinematic_wave_parallel import kinematicWave
 from . import HydroModule
+from numba import njit, prange
+from .numba_helpers import select_float, with_numpy_where, are_float64, are_float64_arrays, are_bool_arrays
+from .routing_helper import use_kernel
+
+
+# Compiled expressions
+
+# The kernels add the rows of a (rows, pixel) array one after the other (first to last row), the order in which
+# numpy adds a few rows; they are used for up to this number of rows
+_MAX_SEQUENTIAL_ROWS = 7
+
+
+def _surface_runoff_fraction_expr(SoilFraction, AvailableWaterForInfiltration, Infiltration):
+    return SoilFraction * np.maximum(AvailableWaterForInfiltration - Infiltration, 0.0)
+
+
+def _runoff_and_sideflow_expr(DirectRunoff, RunoffSoil, RunoffOther, RunoffForest, UZOutflowPixel,
+                              LZOutflowToChannelPixel, MMtoM3, InvPixelLength, InvDtSec):
+    SurfaceRunoff = DirectRunoff + RunoffSoil
+    TotalRunoff = SurfaceRunoff + UZOutflowPixel + LZOutflowToChannelPixel
+    SideflowDirect = DirectRunoff * MMtoM3 * InvPixelLength * InvDtSec
+    SideflowOther = RunoffOther * MMtoM3 * InvPixelLength * InvDtSec
+    SideflowForest = RunoffForest * MMtoM3 * InvPixelLength * InvDtSec
+    return SurfaceRunoff, TotalRunoff, SideflowDirect, SideflowOther, SideflowForest
+
+
+_surface_runoff_fraction_cell = njit(fastmath=False, cache=True)(_surface_runoff_fraction_expr)
+_runoff_and_sideflow_cell = njit(fastmath=False, cache=True)(_runoff_and_sideflow_expr)
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _surface_runoff_soil_kernel(SoilFraction, AvailableWaterForInfiltration, Infiltration, iveg_pres, iveg):
+    num_pixs = SoilFraction.shape[1]
+    SurfaceRunSoil = np.empty(num_pixs)
+    for pix in prange(num_pixs):
+        Runoff = 0.0
+        for k in range(iveg.size):
+            Term = _surface_runoff_fraction_cell(SoilFraction[iveg_pres[k], pix],
+                                                 AvailableWaterForInfiltration[iveg[k], pix], Infiltration[iveg[k], pix])
+            Runoff = Term if k == 0 else Runoff + Term
+        SurfaceRunSoil[pix] = Runoff
+    return SurfaceRunSoil
+
+
+def surface_runoff_soil(SoilFraction, AvailableWaterForInfiltration, Infiltration, iveg_list_pres, iveg_list):
+    """ Surface runoff [mm] of the pixel from the vegetation fractions of one land use: for each fraction, the water
+    available for infiltration that did not infiltrate, times the soil fraction, summed over the fractions.
+    iveg_list_pres and iveg_list are the rows of the fractions in SoilFraction (prescribed vegetation) and in the
+    (vegetation, pixel) arrays of the water available for infiltration and the infiltration. """
+    if (are_float64_arrays(SoilFraction, AvailableWaterForInfiltration, Infiltration)
+            and SoilFraction.ndim == 2 and AvailableWaterForInfiltration.ndim == 2 and Infiltration.ndim == 2
+            and 0 < len(iveg_list) <= _MAX_SEQUENTIAL_ROWS and len(iveg_list) == len(iveg_list_pres)):
+        return _surface_runoff_soil_kernel(SoilFraction, AvailableWaterForInfiltration, Infiltration,
+                                           np.asarray(iveg_list_pres, dtype=np.int64),
+                                           np.asarray(iveg_list, dtype=np.int64))
+    return np.sum(_surface_runoff_fraction_expr(SoilFraction[iveg_list_pres], AvailableWaterForInfiltration[iveg_list],
+                                                Infiltration[iveg_list]), 0)
+
+
+@njit(parallel=True, fastmath=False, cache=True)
+def _runoff_and_sideflow_kernel(DirectRunoff, SurfaceRunSoil, UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3,
+                                InvPixelLength, InvDtSec, ilanduse_other, ilanduse_forest):
+    num_landuse, num_pixs = SurfaceRunSoil.shape
+    SurfaceRunoff = np.empty(num_pixs)
+    TotalRunoff = np.empty(num_pixs)
+    SideflowDirect = np.empty(num_pixs)
+    SideflowOther = np.empty(num_pixs)
+    SideflowForest = np.empty(num_pixs)
+    for pix in prange(num_pixs):
+        RunoffSoil = SurfaceRunSoil[0, pix]
+        for k in range(1, num_landuse):
+            RunoffSoil = RunoffSoil + SurfaceRunSoil[k, pix]
+        RunoffOther = SurfaceRunSoil[ilanduse_other[0], pix]
+        for k in range(1, ilanduse_other.size):
+            RunoffOther = RunoffOther + SurfaceRunSoil[ilanduse_other[k], pix]
+        (SurfaceRunoff[pix], TotalRunoff[pix], SideflowDirect[pix], SideflowOther[pix],
+         SideflowForest[pix]) = _runoff_and_sideflow_cell(
+            DirectRunoff[pix], RunoffSoil, RunoffOther, SurfaceRunSoil[ilanduse_forest, pix], UZOutflowPixel[pix],
+            LZOutflowToChannelPixel[pix], MMtoM3[pix], InvPixelLength[pix], InvDtSec)
+    return SurfaceRunoff, TotalRunoff, SideflowDirect, SideflowOther, SideflowForest
+
+
+def runoff_and_sideflow(DirectRunoff, SurfaceRunSoil, UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3,
+                        InvPixelLength, InvDtSec, ilanduse_other, ilanduse_forest):
+    """ Surface runoff and total runoff [mm] of the pixel for this time step, and the sideflow [m3/s/m pixel-length]
+    to the overland flow routing of the direct runoff area, the other (rainfed and irrigated) fractions and the
+    forest. SurfaceRunSoil (land use, pixel) is the surface runoff of the soil fractions of each land use;
+    ilanduse_other are the rows of the land uses routed as 'other' and ilanduse_forest the row of the forest.
+    Returns SurfaceRunoff, TotalRunoff, SideflowDirect, SideflowOther, SideflowForest. """
+    if (are_float64_arrays(DirectRunoff, SurfaceRunSoil, UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3)
+            and are_float64(InvPixelLength, InvDtSec) and SurfaceRunSoil.ndim == 2
+            and 0 < SurfaceRunSoil.shape[0] <= _MAX_SEQUENTIAL_ROWS
+            and 0 < len(ilanduse_other) <= _MAX_SEQUENTIAL_ROWS):
+        # InvPixelLength is a number or a pixel map (user defined grid size)
+        return _runoff_and_sideflow_kernel(DirectRunoff, SurfaceRunSoil, UZOutflowPixel, LZOutflowToChannelPixel,
+                                           MMtoM3, np.broadcast_to(InvPixelLength, DirectRunoff.shape), InvDtSec,
+                                           np.asarray(ilanduse_other, dtype=np.int64), int(ilanduse_forest))
+    return _runoff_and_sideflow_expr(DirectRunoff, np.sum(SurfaceRunSoil, 0), np.sum(SurfaceRunSoil[ilanduse_other], 0),
+                                     SurfaceRunSoil[ilanduse_forest], UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3,
+                                     InvPixelLength, InvDtSec)
+
+
+def _overland_flow_storage_and_runoff_expr(PixelLength, OFAlphaDirect, OFAlphaOther, OFAlphaForest,
+                                           OFQDirect, OFQOther, OFQForest, Beta, OFQDirectAvg, OFQOtherAvg, OFQForestAvg,
+                                           IsChannel, DtSec, M3toMM, UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3,
+                                           InvNoRoutSteps):
+    OFM3Direct = PixelLength * OFAlphaDirect * OFQDirect ** Beta
+    OFM3Other = PixelLength * OFAlphaOther * OFQOther ** Beta
+    OFM3Forest = PixelLength * OFAlphaForest * OFQForest ** Beta
+    Qall = OFQDirect + OFQOther + OFQForest
+    QallAvg = OFQDirectAvg + OFQOtherAvg + OFQForestAvg
+    M3all = OFM3Direct + OFM3Other + OFM3Forest
+    OFToChanM3 = select_float(IsChannel, QallAvg * DtSec, 0.0)
+    WaterDepth = M3all * M3toMM
+    ToChanM3Runoff = (UZOutflowPixel + LZOutflowToChannelPixel) * MMtoM3 + OFToChanM3
+    ToChanM3RunoffDt = ToChanM3Runoff * InvNoRoutSteps
+    return (OFM3Direct, OFM3Other, OFM3Forest, Qall, QallAvg, M3all, OFToChanM3, WaterDepth, ToChanM3Runoff,
+            ToChanM3RunoffDt)
+
+
+_overland_flow_storage_and_runoff_kernel = njit(parallel=True, fastmath=False, cache=True)(_overland_flow_storage_and_runoff_expr)
+_overland_flow_storage_and_runoff_numpy = with_numpy_where(_overland_flow_storage_and_runoff_expr)
+
+
+def overland_flow_storage_and_runoff(PixelLength, OFAlphaDirect, OFAlphaOther, OFAlphaForest,
+                                     OFQDirect, OFQOther, OFQForest, Beta, OFQDirectAvg, OFQOtherAvg, OFQForestAvg,
+                                     IsChannel, DtSec, M3toMM, UZOutflowPixel, LZOutflowToChannelPixel, MMtoM3,
+                                     InvNoRoutSteps):
+    """ Overland flow after the routing of the direct runoff area, the other fractions and the forest.
+    The storage [m3] of each component is PixelLength * OFAlpha * OFQ**Beta (OFQ: discharge [m3/s]); Qall, QallAvg
+    and M3all are the sums over the 3 components of the discharge, the average discharge and the storage. The average
+    overland flow in channel pixels (IsChannel) is added to the channel (OFToChanM3, [m3]); WaterDepth is the storage
+    in [mm]; ToChanM3Runoff is the groundwater outflow plus OFToChanM3 [m3] and ToChanM3RunoffDt the part of it for
+    one routing sub step. Returns OFM3Direct, OFM3Other, OFM3Forest, Qall, QallAvg, M3all, OFToChanM3, WaterDepth,
+    ToChanM3Runoff, ToChanM3RunoffDt. """
+    if (use_kernel((OFAlphaDirect, OFAlphaOther, OFAlphaForest, OFQDirect, OFQOther, OFQForest), (Beta,))
+            and are_float64_arrays(OFQDirectAvg, OFQOtherAvg, OFQForestAvg, M3toMM, UZOutflowPixel,
+                                   LZOutflowToChannelPixel, MMtoM3)
+            and are_float64(PixelLength, DtSec, InvNoRoutSteps) and are_bool_arrays(IsChannel)):
+        return _overland_flow_storage_and_runoff_kernel(PixelLength, OFAlphaDirect, OFAlphaOther, OFAlphaForest,
+                                                        OFQDirect, OFQOther, OFQForest, Beta, OFQDirectAvg, OFQOtherAvg,
+                                                        OFQForestAvg, IsChannel, DtSec, M3toMM, UZOutflowPixel,
+                                                        LZOutflowToChannelPixel, MMtoM3, InvNoRoutSteps)
+    return _overland_flow_storage_and_runoff_numpy(PixelLength, OFAlphaDirect, OFAlphaOther, OFAlphaForest,
+                                                   OFQDirect, OFQOther, OFQForest, Beta, OFQDirectAvg, OFQOtherAvg,
+                                                   OFQForestAvg, IsChannel, DtSec, M3toMM, UZOutflowPixel,
+                                                   LZOutflowToChannelPixel, MMtoM3, InvNoRoutSteps)
 
 
 class surface_routing(HydroModule):
@@ -129,16 +276,19 @@ class surface_routing(HydroModule):
         self.var.SurfaceRunSoil = self.var.allocateDataArray([self.var.dim_landuse, self.var.dim_pixel])
         for landuse, veg_list in self.var.LANDUSE_VEGETATION.items():
             iveg_list,iveg_list_pres,ilanduse = self.var.get_indexes_from_landuse_and_veg_list_GLOBAL(landuse, veg_list)
-            self.var.SurfaceRunSoil.values[ilanduse] = np.sum((self.var.SoilFraction.values[iveg_list_pres] * \
-                    np.maximum(self.var.AvailableWaterForInfiltration.values[iveg_list] - self.var.Infiltration.values[iveg_list],0)),self.var.SoilFraction.dims.index("vegetation"))
+            self.var.SurfaceRunSoil.values[ilanduse] = surface_runoff_soil(self.var.SoilFraction.values, self.var.AvailableWaterForInfiltration.values,
+                                                                           self.var.Infiltration.values, iveg_list_pres, iveg_list)
 
-        self.var.SurfaceRunoff = self.var.DirectRunoff + np.sum(self.var.SurfaceRunSoil.values,self.var.SurfaceRunSoil.dims.index("landuse"))
-        
+        ilusevalues = []
+        for luse in ["Rainfed","Irrigated"]:
+            ilusevalues.append(self.var.epic_settings.soil_uses.index(luse))
+        (self.var.SurfaceRunoff, self.var.TotalRunoff, SideflowDirect, SideflowOther, SideflowForest) = runoff_and_sideflow(
+            self.var.DirectRunoff, self.var.SurfaceRunSoil.values, self.var.UZOutflowPixel, self.var.LZOutflowToChannelPixel,
+            self.var.MMtoM3, self.var.InvPixelLength, self.var.InvDtSec, ilusevalues, self.var.epic_settings.soil_uses.index('Forest'))
+        # SurfaceRunSoil is summed over its first axis (land use)
         # Surface runoff for this time step (mm)
         # Note that SurfaceRunoff ONLY includes surface runoff generated during current time
         # step (WaterDepth includes routed runoff from previous steps as well)
-
-        self.var.TotalRunoff = self.var.SurfaceRunoff + self.var.UZOutflowPixel + self.var.LZOutflowToChannelPixel
 
         # ************************************************************
         # ***** ROUTING SURFACE RUNOFF TO CHANNEL ********************
@@ -147,13 +297,6 @@ class surface_routing(HydroModule):
         # Domain: whole pixel
         # Routing of overland flow to channel using kinematic wave
         # Note that all 'new' water is added as side-flow
-        SideflowDirect = self.var.DirectRunoff * self.var.MMtoM3 * self.var.InvPixelLength * self.var.InvDtSec
-        ilusevalues = []
-        for luse in ["Rainfed","Irrigated"]:
-            ilusevalues.append(self.var.epic_settings.soil_uses.index(luse))
-
-        SideflowOther = np.sum(self.var.SurfaceRunSoil.values[ilusevalues],self.var.SurfaceRunSoil.dims.index("landuse")) * self.var.MMtoM3 * self.var.InvPixelLength * self.var.InvDtSec
-        SideflowForest = self.var.SurfaceRunSoil.values[self.var.epic_settings.soil_uses.index('Forest')] * self.var.MMtoM3 * self.var.InvPixelLength * self.var.InvDtSec
         # All surface runoff that is generated during current time step added as side flow [m3/s/m pixel-length]
 
         self.direct_surface_router.kinematicWaveRouting(self.var.OFQDirectAvg,self.var.OFQDirect, SideflowDirect)
@@ -196,31 +339,21 @@ class surface_routing(HydroModule):
         #                    self.var.InvOFAlphaForest)**(self.var.InvBeta)
 
         
-        self.var.OFM3Direct = self.var.PixelLength * self.var.OFAlpha.values[self.var.dim_runoff[1].index('Direct')] * self.var.OFQDirect**self.var.Beta
-        self.var.OFM3Other = self.var.PixelLength * self.var.OFAlpha.values[self.var.dim_runoff[1].index('Other')] * self.var.OFQOther**self.var.Beta
-        self.var.OFM3Forest = self.var.PixelLength * self.var.OFAlpha.values[self.var.dim_runoff[1].index('Forest')] * self.var.OFQForest**self.var.Beta
-        # Overland flow storage for different components at the end of routing step [m3]
-        
-        self.var.Qall = self.var.OFQDirect + self.var.OFQOther + self.var.OFQForest
-        self.var.QallAvg = self.var.OFQDirectAvg + self.var.OFQOtherAvg + self.var.OFQForestAvg
-        self.var.M3all = self.var.OFM3Direct + self.var.OFM3Other + self.var.OFM3Forest
-        # Total overland flow storage [m3]
-
-        # cmcheck
-        # this should be calculated using the average flow
-        self.var.OFToChanM3 = np.where(self.var.IsChannel, self.var.QallAvg * self.var.DtSec, 0)
-        # self.var.OFToChanM3 = np.where(self.var.IsChannel, self.var.Qall * self.var.DtSec, 0)
-        # Overland flow in channel pixels (in [m3])is added to channel
-
-
-        self.var.WaterDepth = self.var.M3all * self.var.M3toMM
-        # Update water depth [mm]
-
+        # Overland flow storage for different components at the end of routing step [m3], total overland flow
+        # discharge and storage [m3/s, m3], overland flow in channel pixels (in [m3]) added to channel
+        # (calculated using the average flow), water depth [mm]
+        (self.var.OFM3Direct, self.var.OFM3Other, self.var.OFM3Forest, self.var.Qall, self.var.QallAvg, self.var.M3all,
+         self.var.OFToChanM3, self.var.WaterDepth, self.var.ToChanM3Runoff, self.var.ToChanM3RunoffDt) = overland_flow_storage_and_runoff(
+            self.var.PixelLength,
+            self.var.OFAlpha.values[self.var.dim_runoff[1].index('Direct')], self.var.OFAlpha.values[self.var.dim_runoff[1].index('Other')],
+            self.var.OFAlpha.values[self.var.dim_runoff[1].index('Forest')],
+            self.var.OFQDirect, self.var.OFQOther, self.var.OFQForest, self.var.Beta,
+            self.var.OFQDirectAvg, self.var.OFQOtherAvg, self.var.OFQForestAvg,
+            self.var.IsChannel, self.var.DtSec, self.var.M3toMM, self.var.UZOutflowPixel, self.var.LZOutflowToChannelPixel,
+            self.var.MMtoM3, self.var.InvNoRoutSteps)
         ## self.var.ToChanM3Runoff = accuflux(self.var.LddToChan, (decompress(self.var.UZOutflowPixel) + decompress(self.var.LZOutflowToChannelPixel)) * self.var.MMtoM3) + self.var.OFToChanM3
 
         # All runoff that enters the channel: groundwater + surface runoff
         # Note that all groundwater/inter-flow is routed to nearest river pixel
         # within one time step
-        self.var.ToChanM3Runoff =  (self.var.UZOutflowPixel + self.var.LZOutflowToChannelPixel) * self.var.MMtoM3 + self.var.OFToChanM3
-        self.var.ToChanM3RunoffDt = self.var.ToChanM3Runoff * self.var.InvNoRoutSteps
-        # runoff of 1 substep
+        # ToChanM3Runoff: [m3]; ToChanM3RunoffDt: runoff of 1 substep

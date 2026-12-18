@@ -23,6 +23,49 @@ from ..global_modules.add1 import loadmap, loadmap_base, makenumpy, defsoil
 from ..global_modules.settings import LisSettings, MaskInfo
 from ..global_modules.errors import LisfloodError
 from . import HydroModule
+from numba import njit
+from .numba_helpers import are_float64, are_float64_arrays
+
+
+# Compiled expressions
+
+def _lower_zone_outflow_expr(LowerZoneK, LZ, LZThreshold):
+    LZOutflow = np.minimum(LowerZoneK * LZ, LZ - LZThreshold)
+    LZOutflow = np.maximum(LZOutflow, 0.0)
+    LZ -= LZOutflow
+    return LZOutflow
+
+
+_lower_zone_outflow_kernel = njit(parallel=True, fastmath=False, cache=True)(_lower_zone_outflow_expr)
+
+
+def lower_zone_outflow(LowerZoneK, LZ, LZThreshold):
+    """ Outflow out of the lower zone [mm per model time step], from the linear reservoir (LowerZoneK * LZ). It
+    stops when the storage LZ is below its threshold LZThreshold. LZ is reduced by the outflow (in place).
+    LowerZoneK and LZThreshold are maps or numbers. """
+    if are_float64_arrays(LZ) and are_float64(LowerZoneK, LZThreshold):
+        return _lower_zone_outflow_kernel(LowerZoneK, LZ, LZThreshold)
+    return _lower_zone_outflow_expr(LowerZoneK, LZ, LZThreshold)
+
+
+def _lower_zone_percolation_and_loss_expr(LZ, GwPercUZLZPixel, GwLossStep, GwLossCUM):
+    LZ += GwPercUZLZPixel
+    GwLossLZ = np.maximum(np.minimum(GwLossStep, LZ), 0.0)
+    LZNew = LZ - GwLossLZ
+    GwLossCUM += GwLossLZ
+    return GwLossLZ, LZNew
+
+
+_lower_zone_percolation_and_loss_kernel = njit(parallel=True, fastmath=False, cache=True)(_lower_zone_percolation_and_loss_expr)
+
+
+def lower_zone_percolation_and_loss(LZ, GwPercUZLZPixel, GwLossStep, GwLossCUM):
+    """ Adds the percolation from the upper to the lower zone GwPercUZLZPixel to the storage LZ (in place) and takes
+    the groundwater loss out of it: the loss is at most GwLossStep (GwLoss * DtDay) and at most the storage, not below 0.
+    The loss is added to the cumulative loss GwLossCUM (in place). Returns the loss and the new storage [mm]. """
+    if are_float64_arrays(LZ, GwPercUZLZPixel, GwLossStep, GwLossCUM):
+        return _lower_zone_percolation_and_loss_kernel(LZ, GwPercUZLZPixel, GwLossStep, GwLossCUM)
+    return _lower_zone_percolation_and_loss_expr(LZ, GwPercUZLZPixel, GwLossStep, GwLossCUM)
 
 
 class groundwater(HydroModule):
@@ -152,14 +195,13 @@ class groundwater(HydroModule):
     def dynamic(self):
         # outflow from LZ to channel stops when LZ is below its threshold.
         # LZ can be below its threshold because of water abstractions
-        self.var.LZOutflow = np.minimum(self.var.LowerZoneK * self.var.LZ, self.var.LZ - self.var.LZThreshold)
+        # NB: the helper updates self.var.LZ in place (LZ -= outflow); it returns the outflow only
+        self.var.LZOutflow = lower_zone_outflow(self.var.LowerZoneK, self.var.LZ, self.var.LZThreshold)
         # Outflow out of lower zone [mm per model timestep]
-        self.var.LZOutflow = np.maximum(self.var.LZOutflow, 0)
         # No outflow if LZ is below threshold
         self.var.LZOutflowToChannel = self.var.LZOutflow
         # And the remaining amount goes to the channel
-
-        self.var.LZ -= self.var.LZOutflow
+        # (the lower zone storage LZ is reduced by the outflow)
         # Update upper-, lower zone storage
 
         self.var.UZOutflowPixel = self.var.deffraction(self.var.UZOutflow)
@@ -169,20 +211,17 @@ class groundwater(HydroModule):
         #  Compute pixel-average flux
         # to Lower Zone
 
-        self.var.LZ += self.var.GwPercUZLZPixel
-        # (ground)water in lower response box [mm]
-
-        self.var.GwLossLZ = np.maximum(np.minimum(self.var.GwLossStep, self.var.LZ), 0.0)
+        # NB: the helper also updates self.var.GwLossCUM in place
+        self.var.GwLossLZ, self.var.LZ = lower_zone_percolation_and_loss(self.var.LZ, self.var.GwPercUZLZPixel, self.var.GwLossStep, self.var.GwLossCUM)
+        # (ground)water in lower response box [mm]: percolation from the upper zone added, then groundwater loss
         # same method as GWPerc
         # maximum value is controlled by GwLossStep (which is GWLoss*DtDay)
         # prevention to go negative, when LZ is negative
-        self.var.LZ = self.var.LZ - self.var.GwLossLZ
-        # (ground)water in lower response box [mm]
 
         self.var.GwLossPixel = self.var.GwLossLZ
         # from GROUNDWATER TRANSFER to here
         # Compute pixel-average fluxes
-        self.var.GwLossCUM += self.var.GwLossPixel
+        # (GwLossCUM is increased by the loss in lower_zone_percolation_and_loss)
         self.var.GwLossWB = self.var.GwLossPixel
         # Accumulated groundwater loss over simulation period [mm]
         

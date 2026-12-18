@@ -18,21 +18,13 @@ from __future__ import absolute_import, print_function
 from nine import range
 
 import numpy as np
-from numba import njit, vectorize
+from numba import njit
 
 from ..global_modules.add1 import loadmap
 from ..global_modules.settings import MaskInfo
 from ..global_modules.parallelization import get_model_dtype
 from . import HydroModule
-
-
-@vectorize(['float64(boolean, float64, float64)', 'float32(boolean, float32, float32)'], cache=True)
-def select_float(condition, x, y):
-    """ Element-wise select: x where condition is True, else y (float64 or float32 arrays).
-    Defined as a numba ufunc so the compiler can merge it with the surrounding array
-    expressions into a single parallel loop.
-    """
-    return x if condition else y
+from .numba_helpers import select_float
 
 
 @njit(parallel=True, fastmath=False, cache=True)
